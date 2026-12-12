@@ -7,6 +7,18 @@ A cross-platform desktop app (**Tauri v2 + Rust + Python**) that turns Spotify l
 
 > **⚠️ Legal note:** Downloading copyrighted audio may violate the terms of service of the source sites and the rights of copyright holders. Use this only for content you are legally allowed to download — your own uploads, public-domain material, or with explicit permission. The author accepts no responsibility for misuse.
 
+## 🚀 What's new in 0.3.6
+
+**Fixed silent download failures.** The v0.3.5 retry logic aborted on the first non-bot error (e.g. Chrome not found) without trying fallback strategies. Now all strategies are always tried before failing.
+
+**Fixed preview with no audio / video without sound.** Removed the webpo PO-token override that broke the PO token server fallback. Video preview now tries format 18 (combined audio+video) first so sound is always present.
+
+**Fixed activity panel not expanding.** The CSS grid row was fixed at 44px, clipping the expanded 300px panel. Now uses `auto` so the panel visibly grows.
+
+**Per-song size probe progress.** The UI now updates "Pricing X / Y" for every track (including cached ones) and logs each priced song to the activity log.
+
+**Deduplicated quality dropdown.** Options are now keyed by (quality, codec) so no duplicate entries appear, and the option whose track count is closest to the total playlist size is auto-selected.
+
 ## 🚀 What's new in 0.3.5
 
 **Automatic PO token extraction via Chrome cookies.** The downloader sidecar now tries `--cookies-from-browser chrome` first, so users with Chrome logged in get YouTube PO tokens automatically — no manual setup needed. Falls back gracefully if Chrome isn't available.

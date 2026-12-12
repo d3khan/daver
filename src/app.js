@@ -419,16 +419,18 @@
       const r = await invoke("probe_size", { url: probeUrl, quality: "best", fast: true });
       if (gen !== state.probeGen) return;
       state.sizeCache[t.id] = (r && r.qualities) || [];
+      addLog("Priced: " + (t.title || t.id) + " (" + ((r && r.qualities) || []).length + " formats)", "info");
     } catch (e) {
-      if (gen === state.probeGen) state.sizeCache[t.id] = [];
+      if (gen === state.probeGen) { state.sizeCache[t.id] = []; addLog("Size probe failed: " + (t.title || t.id), "warn"); }
     }
   }
 
   async function probeAll(tracks) {
     const gen = ++state.probeGen;
-    const list = (tracks || []).filter(t => t && t.id && !state.sizeCache[t.id]);
+    const all = (tracks || []).filter(t => t && t.id);
+    const list = all.filter(t => !state.sizeCache[t.id]);
     let done = 0;
-    const total = list.length;
+    const total = all.length; // show progress against ALL tracks, not just uncached
     const worker = async () => {
       while (true) {
         if (gen !== state.probeGen) return;
@@ -442,6 +444,9 @@
         }
       }
     };
+    // Count already-cached tracks as done immediately so the counter starts high
+    done = total - list.length;
+    if (total > 0) setTotalText("Pricing " + done + " / " + total + "…");
     const workers = [];
     const n = Math.min(PROBE_CONCURRENCY, list.length);
     for (let i = 0; i < n; i++) workers.push(worker());
@@ -660,10 +665,12 @@
         state.sizeCache[track.id].forEach(q => {
           const key = state.mediaMode === "video" ? q.height : q.abr;
           if (!key) return;
-          if (!qualityMap.has(key)) {
-            qualityMap.set(key, { key, codec: q.vcodec || q.acodec || q.ext || "?", totalSize: 0, trackCount: 0, est: false });
+          const codec = q.vcodec || q.acodec || q.ext || "?";
+          const mapKey = key + "|" + codec; // composite key: dedup by (quality, codec)
+          if (!qualityMap.has(mapKey)) {
+            qualityMap.set(mapKey, { key, codec, totalSize: 0, trackCount: 0, est: false });
           }
-          const entry = qualityMap.get(key);
+          const entry = qualityMap.get(mapKey);
           entry.trackCount++;
           if (q.size_bytes) {
             entry.totalSize += q.size_bytes;
@@ -686,7 +693,17 @@
       }
       sel.appendChild(opt);
     });
-    if (sel.options.length > 1) sel.value = sel.options[1].value;
+    // Select the option whose trackCount is closest to the total number of tracks
+    if (sel.options.length > 1) {
+      const totalTracks = tracks.length;
+      let bestIdx = 1, bestDiff = Infinity;
+      for (let i = 1; i < sel.options.length; i++) {
+        const opt = sorted[i - 1];
+        const diff = Math.abs(opt.trackCount - totalTracks);
+        if (diff < bestDiff) { bestDiff = diff; bestIdx = i; }
+      }
+      sel.value = sel.options[bestIdx].value;
+    }
     sel.disabled = false;
     sel.addEventListener("change", checkReady);
     sel.addEventListener("change", updateTotal);

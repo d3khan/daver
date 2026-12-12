@@ -83,19 +83,16 @@ def download(query, out_base, ffmpeg_path, song="", artist="",
         ))
 
     # Phase 3 (v0.3.5): smarter retry with strategy escalation.
-    # Only retry on bot errors; non-bot errors fail fast.
-    # Order: chrome+runtime_opts → runtime_opts → webpo_only → fast_no_po
+    # Order: chrome+runtime_opts → runtime_opts → fast_no_po
     fast_opts = {k: v for k, v in opts.items() if k not in ("cookiesfrombrowser", "cookiefile")}
     webpo_opts = dict(opts)
     webpo_opts.pop("cookiesfrombrowser", None)
     webpo_opts.pop("cookiefile", None)
-    ea = webpo_opts.setdefault("extractor_args", {})
-    ea.setdefault("youtube", {}).setdefault("po_token", ["webpo"])
 
     strategies = [
         ("chrome+runtime_opts", chrome_opts),
         ("runtime_opts", opts),
-        ("webpo_only", webpo_opts),
+        ("no_cookies", webpo_opts),
         ("fast_no_po", fast_opts),
     ]
 
@@ -112,13 +109,11 @@ def download(query, out_base, ffmpeg_path, song="", artist="",
             break
         except Exception as e:
             last_err = e
-            if not _is_bot_err(e):
-                # Non-bot error — fail fast, don't retry
-                util.cleanup_leftovers(out_base)
-                return fail(e)
+            # Always try the next strategy — a cookie/browser error on one
+            # strategy must not abort the whole download.
             continue
     else:
-        # All strategies failed with bot errors — let Rust emit batch-paused
+        # All strategies failed — return last error so Rust can emit batch-paused if bot-related
         util.cleanup_leftovers(out_base)
         return fail(last_err)
 

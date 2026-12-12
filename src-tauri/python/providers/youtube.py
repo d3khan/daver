@@ -194,10 +194,6 @@ def runtime_opts():
     if url:
         ea = opts.setdefault("extractor_args", {})
         ea.setdefault("youtubepot-bgutilhttp", {"base_url": [url]})
-
-    # Phase 2 (v0.3.5): use webpo extractor for PO tokens — can work without cookies.
-    ea = opts.setdefault("extractor_args", {})
-    ea.setdefault("youtube", {}).setdefault("po_token", ["webpo"])
     return opts
 
 

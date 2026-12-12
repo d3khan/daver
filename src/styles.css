@@ -112,7 +112,7 @@ img { display: block; }
   padding: 0 20px;
   display: grid;
   grid-template-columns: var(--sidebar-w) 1fr;
-  grid-template-rows: 1fr var(--activity-h);
+  grid-template-rows: 1fr auto;
   grid-template-areas: "sidebar main" "activity activity";
   gap: 0 20px;
 }
