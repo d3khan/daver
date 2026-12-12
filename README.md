@@ -7,6 +7,16 @@ A cross-platform desktop app (**Tauri v2 + Rust + Python**) that turns Spotify l
 
 > **⚠️ Legal note:** Downloading copyrighted audio may violate the terms of service of the source sites and the rights of copyright holders. Use this only for content you are legally allowed to download — your own uploads, public-domain material, or with explicit permission. The author accepts no responsibility for misuse.
 
+## 🚀 What's new in 0.3.5
+
+**Automatic PO token extraction via Chrome cookies.** The downloader sidecar now tries `--cookies-from-browser chrome` first, so users with Chrome logged in get YouTube PO tokens automatically — no manual setup needed. Falls back gracefully if Chrome isn't available.
+
+**webpo extractor support.** Added yt-dlp's newer `webpo` PO-token extractor, which can sometimes fetch tokens anonymously without any browser cookies.
+
+**Smarter retry before verification modal.** The downloader now escalates through multiple extraction strategies (Chrome cookies → PO server → webpo → fast no-PO) before showing the "YouTube blocked" modal. Transient PO failures resolve without user intervention.
+
+**Better batch-paused message.** The verification modal now clearly states that all fallback strategies were exhausted, instead of suggesting "watch a video" (which doesn't help since the sidecar can't access browser sessions).
+
 ## 🚀 What's new in 0.3.0
 
 **Official studio audio, not music-video rips.** Audio downloads now resolve through the YouTube Music catalog via `ytmusicapi`, then score candidates to prefer album/art tracks (`MUSIC_VIDEO_TYPE_ATV`) over official videos, live takes, remixes, covers and sped-up edits. Matching uses the artist, title and track duration already known from Spotify metadata.

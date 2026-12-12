@@ -120,7 +120,7 @@ pub async fn download_batch(app: &AppHandle, tracks: Vec<TrackMeta>, output_dir:
                         if !bot_paused {
                             bot_paused = true;
                             let _ = app.emit("batch-paused", json!({"reason": "bot-check", "title": meta.title,
-                                "message": "YouTube is asking for verification. Watch any short video in your browser, then click Continue."}));
+                                "message": "YouTube blocked this download after all fallback strategies. Try updating the app or using a different source."}));
                             let ctrl = app.state::<BatchControl>(); ctrl.pause(); ctrl.wait_until_resumed().await;
                             sleep(Duration::from_secs(2)).await; continue;
                         } else {
