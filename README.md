@@ -7,6 +7,18 @@ A cross-platform desktop app (**Tauri v2 + Rust + Python**) that turns Spotify l
 
 > **⚠️ Legal note:** Downloading copyrighted audio may violate the terms of service of the source sites and the rights of copyright holders. Use this only for content you are legally allowed to download — your own uploads, public-domain material, or with explicit permission. The author accepts no responsibility for misuse.
 
+## 🚀 What's new in 0.3.7
+
+**Fixed DPAPI error showing despite successful download.** The sidecar runner treated any stderr "ERROR:" line as failure — even yt-dlp's log for a failed fallback strategy that later succeeded. Now only the JSON success/error events on stdout determine outcome.
+
+**Percentage display rounded to 2 decimals.** Both the progress bar counts and the download detail title now show `XX.YY%` for finer granularity.
+
+**Search/activity results no longer clear on random clicks.** The global click handler that hid results when clicking outside UI controls has been removed. Results persist until replaced by a new search, and are only empty on initial app open.
+
+**Progressive size probing for playlists.** The probe-generation cancellation that caused "0 → done" jumps and incomplete probing is removed for bulk probes (cache prevents duplicates). The "Pricing X / Y" counter now updates per track as sizes are resolved.
+
+**Bulk quality dropdown auto-selects the single best quality.** Instead of showing all (quality, codec) combinations, the dropdown now groups by quality, picks the one covering the most tracks in the playlist (tie-break: higher bitrate/resolution), and shows only that option pre-selected — labeled with "X/Y tracks".
+
 ## 🚀 What's new in 0.3.6
 
 **Fixed silent download failures.** The v0.3.5 retry logic aborted on the first non-bot error (e.g. Chrome not found) without trying fallback strategies. Now all strategies are always tried before failing.

@@ -118,7 +118,7 @@
     if (barFill) barFill.style.width = percent + "%";
     if (miniFill) miniFill.style.width = percent + "%";
     if (phase) phase.textContent = status;
-    if (counts) counts.textContent = (percent || 0) + "%";
+    if (counts) counts.textContent = (percent || 0).toFixed(2) + "%";
     if (title) title.textContent = status;
     if (summary) summary.textContent = status;
   }
@@ -142,7 +142,7 @@
       const p = event.payload || {};
       const mb = (n) => ((Number(n) || 0) / 1048576).toFixed(1);
       const el = $("progress-title");
-      if (el) el.textContent = `${p.title || "Downloading"} — ${mb(p.downloaded)} / ${mb(p.total)} MB (${p.percent || 0}%)`;
+      if (el) el.textContent = `${p.title || "Downloading"} — ${mb(p.downloaded)} / ${mb(p.total)} MB (${(p.percent || 0).toFixed(2)}%)`;
     });
 
     window.__TAURI__.event.listen("download-error", (event) => addLog(event.payload?.error || "Unknown error", "error"));
@@ -417,28 +417,27 @@
     if (state.sizeCache[t.id]) return;
     try {
       const r = await invoke("probe_size", { url: probeUrl, quality: "best", fast: true });
-      if (gen !== state.probeGen) return;
+      // Only honour probeGen cancellation when explicitly passed (single-track probes)
+      if (gen !== undefined && gen !== state.probeGen) return;
       state.sizeCache[t.id] = (r && r.qualities) || [];
       addLog("Priced: " + (t.title || t.id) + " (" + ((r && r.qualities) || []).length + " formats)", "info");
     } catch (e) {
-      if (gen === state.probeGen) { state.sizeCache[t.id] = []; addLog("Size probe failed: " + (t.title || t.id), "warn"); }
+      if (gen === undefined || gen === state.probeGen) { state.sizeCache[t.id] = []; addLog("Size probe failed: " + (t.title || t.id), "warn"); }
     }
   }
 
   async function probeAll(tracks) {
-    const gen = ++state.probeGen;
     const all = (tracks || []).filter(t => t && t.id);
     const list = all.filter(t => !state.sizeCache[t.id]);
     let done = 0;
     const total = all.length; // show progress against ALL tracks, not just uncached
     const worker = async () => {
       while (true) {
-        if (gen !== state.probeGen) return;
         const t = list.shift();
         if (!t) return;
-        await probeOne(t, gen);
+        await probeOne(t);
         done++;
-        if (gen === state.probeGen && total > 0) {
+        if (total > 0) {
           setTotalText("Pricing " + done + " / " + total + "…");
           updateTotal();
         }
@@ -451,7 +450,8 @@
     const n = Math.min(PROBE_CONCURRENCY, list.length);
     for (let i = 0; i < n; i++) workers.push(worker());
     await Promise.all(workers);
-    if (gen === state.probeGen) { updateTotal(); saveSizeCache(); }
+    updateTotal();
+    saveSizeCache();
   }
 
   async function resolveSingle(query) {
@@ -666,44 +666,50 @@
           const key = state.mediaMode === "video" ? q.height : q.abr;
           if (!key) return;
           const codec = q.vcodec || q.acodec || q.ext || "?";
-          const mapKey = key + "|" + codec; // composite key: dedup by (quality, codec)
-          if (!qualityMap.has(mapKey)) {
-            qualityMap.set(mapKey, { key, codec, totalSize: 0, trackCount: 0, est: false });
+          if (!qualityMap.has(key)) {
+            qualityMap.set(key, { key, codec, totalSize: 0, trackCount: 0, est: false });
           }
-          const entry = qualityMap.get(mapKey);
+          const entry = qualityMap.get(key);
           entry.trackCount++;
           if (q.size_bytes) {
             entry.totalSize += q.size_bytes;
             if (q.size_kind === "estimate") entry.est = true;
           }
+          // Prefer a non-"?" codec for display
+          if (entry.codec === "?" && codec !== "?") entry.codec = codec;
         });
       }
     });
-    const sorted = Array.from(qualityMap.values()).sort((a, b) => b.key - a.key);
-    sorted.forEach(q => {
-      const opt = document.createElement("option");
-      const sizeMB = (q.totalSize / (1024 * 1024)).toFixed(1);
-      const sizeStr = q.totalSize ? (q.est ? "≈ " + sizeMB : sizeMB) + " MB" : "size unknown";
-      if (state.mediaMode === "video") {
-        opt.value = q.key;
-        opt.textContent = `${q.key}p · ${q.codec} · ${sizeStr} total (${q.trackCount} tracks)`;
-      } else {
-        opt.value = q.key;
-        opt.textContent = `${q.key}kbps · ${q.codec} · ${sizeStr} total (${q.trackCount} tracks)`;
-      }
-      sel.appendChild(opt);
-    });
-    // Select the option whose trackCount is closest to the total number of tracks
-    if (sel.options.length > 1) {
-      const totalTracks = tracks.length;
-      let bestIdx = 1, bestDiff = Infinity;
-      for (let i = 1; i < sel.options.length; i++) {
-        const opt = sorted[i - 1];
-        const diff = Math.abs(opt.trackCount - totalTracks);
-        if (diff < bestDiff) { bestDiff = diff; bestIdx = i; }
-      }
-      sel.value = sel.options[bestIdx].value;
+    if (qualityMap.size === 0) {
+      sel.innerHTML = '<option value="">No sizes available</option>';
+      sel.disabled = true;
+      checkReady();
+      updateTotal();
+      return;
     }
+    // Find quality with max trackCount, tie-break by higher quality (key)
+    let bestKey = null, bestCount = -1, bestQuality = -1;
+    qualityMap.forEach((v, k) => {
+      const keyNum = Number(k);
+      if (v.trackCount > bestCount || (v.trackCount === bestCount && keyNum > bestQuality)) {
+        bestCount = v.trackCount;
+        bestQuality = keyNum;
+        bestKey = k;
+      }
+    });
+    const best = qualityMap.get(bestKey);
+    const sizeMB = (best.totalSize / (1024 * 1024)).toFixed(1);
+    const sizeStr = best.totalSize ? (best.est ? "≈ " + sizeMB : sizeMB) + " MB" : "size unknown";
+    const opt = document.createElement("option");
+    if (state.mediaMode === "video") {
+      opt.value = best.key;
+      opt.textContent = `${best.key}p · ${best.codec} · ${sizeStr} total (${best.trackCount}/${tracks.length} tracks)`;
+    } else {
+      opt.value = best.key;
+      opt.textContent = `${best.key}kbps · ${best.codec} · ${sizeStr} total (${best.trackCount}/${tracks.length} tracks)`;
+    }
+    opt.selected = true;
+    sel.appendChild(opt);
     sel.disabled = false;
     sel.addEventListener("change", checkReady);
     sel.addEventListener("change", updateTotal);
@@ -988,19 +994,6 @@
       closeSyncDeleteModal();
     });
     wireUtilityControls();
-    document.addEventListener("click", (e) => {
-      // Don't hide search results when interacting with any UI control
-      if (e.target.closest('button, input, select, textarea, [role="tab"]')) return;
-      const input = $("url-input");
-      const results = $("search-results");
-      const findBtn = $("find-btn");
-      const previewBtn = $("preview-btn");
-      if (input && results && findBtn && previewBtn &&
-          !input.contains(e.target) && !results.contains(e.target) &&
-          !findBtn.contains(e.target) && !previewBtn.contains(e.target)) {
-        results.hidden = true;
-      }
-    });
     document.addEventListener("keydown", (e) => {
       const overlay = $("preview-overlay");
       if (!overlay || overlay.hidden) return;

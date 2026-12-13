@@ -1,6 +1,6 @@
 [package]
 name = "daver"
-version = "0.3.6"
+version = "0.3.7"
 description = "daver"
 authors = ["d3khan"]
 edition = "2024"

@@ -49,11 +49,9 @@ where F: FnMut(Value) {
                     }
                 }
             }
-            CommandEvent::Stderr(line) => {
-                let text = String::from_utf8_lossy(&line);
-                if text.contains("ERROR:") || text.contains("Traceback") {
-                    err = Some(text.trim().to_string());
-                }
+            CommandEvent::Stderr(_line) => {
+                // Ignore stderr - the JSON protocol on stdout is the authoritative source.
+                // yt-dlp logs errors for failed fallback strategies even when a later strategy succeeds.
             }
             CommandEvent::Terminated(p) => code = p.code,
             _ => {}
