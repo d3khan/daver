@@ -1,7 +1,7 @@
 {
   "name": "daver",
   "private": true,
-  "version": "0.3.7",
+  "version": "0.3.8",
   "description": "daver - Tauri v2 desktop app that downloads and syncs Spotify playlists as tagged MP3s.",
   "scripts": {
     "tauri": "tauri",

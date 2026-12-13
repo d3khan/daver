@@ -39,7 +39,9 @@ def _preview_url_fast(target, mode):
     opts = {"quiet": True, "no_warnings": True, "skip_download": True,
             "noplaylist": True, "socket_timeout": 8, "retries": 1, "force_ipv4": True}
     if mode == "video":
-        opts["format"] = "18/22/134/133/160/43/34/5/6/17/36/13/12/10/9/8/7/6/5/4/3/2/1"
+        # Only combined formats (video+audio in one stream) for preview
+        # 18=360p, 22=720p, 37=1080p, 38=3072p, 597-600=various combined
+        opts["format"] = "22/18/37/38/597/598/599/600/43/34/35/44/45/46/5/6/13/17"
     else:
         opts["format"] = "139/140/249/250/251/233/234/599/600"
     with yt_dlp.YoutubeDL(opts) as ydl:
@@ -58,7 +60,8 @@ def _preview_url_with_pot(target, mode):
     opts = {"quiet": True, "no_warnings": True, "skip_download": True,
             "noplaylist": True, "socket_timeout": 10, "retries": 1, "force_ipv4": True}
     if mode == "video":
-        opts["format"] = "18/22/134/133/160/43/34/5/6/17/36/13/12/10/9/8/7/6/5/4/3/2/1"
+        # Only combined formats (video+audio in one stream) for preview
+        opts["format"] = "22/18/37/38/597/598/599/600/43/34/35/44/45/46/5/6/13/17"
     else:
         opts["format"] = "139/140/249/250/251/233/234/599/600"
     try:

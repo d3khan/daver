@@ -479,6 +479,7 @@
           populateBulkDropdown(results);
         } else {
           state.selectedTracks = results;
+          populateQualityDropdown(results[0]);
           checkReady();
         }
       }

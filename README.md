@@ -7,6 +7,12 @@ A cross-platform desktop app (**Tauri v2 + Rust + Python**) that turns Spotify l
 
 > **⚠️ Legal note:** Downloading copyrighted audio may violate the terms of service of the source sites and the rights of copyright holders. Use this only for content you are legally allowed to download — your own uploads, public-domain material, or with explicit permission. The author accepts no responsibility for misuse.
 
+## 🚀 What's new in 0.3.8
+
+**Video preview now has audio.** Preview extraction restricted to combined formats (video+audio in one stream: 18, 22, 37, 38, 597-600, legacy combined formats) instead of falling back to video-only DASH formats that have no sound.
+
+**Single Spotify track links work in single mode.** The quality dropdown is now populated immediately after search resolves a single track, so the download button enables without needing to click the result card first.
+
 ## 🚀 What's new in 0.3.7
 
 **Fixed DPAPI error showing despite successful download.** The sidecar runner treated any stderr "ERROR:" line as failure — even yt-dlp's log for a failed fallback strategy that later succeeded. Now only the JSON success/error events on stdout determine outcome.
