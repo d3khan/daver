@@ -1,4 +1,5 @@
 pub mod batch;
+pub mod logger;
 pub mod pot_server;
 pub mod commands;
 pub mod download;
@@ -21,6 +22,11 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
         .setup(|app| {
+        // --- file logger: daver_log_<TIMESTAMP>.log beside the exe ---
+        match logger::init_logger() {
+            Ok(p) => logger::log_info("app", &format!("log file created: {}", p.display())),
+            Err(e) => eprintln!("[logger] init failed: {e}"),
+        }
         // --- private Node runtime for PO tokens ---
         let _pot = pot_server::PotServer::start(app.handle());
         if _pot.is_some() {
@@ -74,6 +80,8 @@ pub fn run() {
             commands::probe_size, commands::resolve_target, commands::download_track, commands::pick_folder,
             commands::get_settings, commands::save_settings, commands::delete_orphaned_files,
             commands::get_preview, commands::get_history,
+            commands::log_trace, commands::log_debug, commands::log_info, commands::log_warn, commands::log_error,
+            commands::get_log_path,
             batch::resume_batch,
         ])
         .run(tauri::generate_context!())

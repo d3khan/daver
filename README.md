@@ -7,6 +7,14 @@ A cross-platform desktop app (**Tauri v2 + Rust + Python**) that turns Spotify l
 
 > **⚠️ Legal note:** Downloading copyrighted audio may violate the terms of service of the source sites and the rights of copyright holders. Use this only for content you are legally allowed to download — your own uploads, public-domain material, or with explicit permission. The author accepts no responsibility for misuse.
 
+## 🚀 What's new in 0.3.9
+
+**File-based logging replaces the on-screen activity log.** Every launch creates a new `daver_log_<YYYYMMDD_HHMMSS>.log` next to the app executable (no size limit, old logs preserved). Every line is tagged with a level — `TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR` — so you can grep/filter easily. The in-app log panel has been removed; the expanded activity panel now shows only the overall progress bar and per-track progress bars.
+
+**Per-track progress bars now complete correctly.** Track status is resolved by parsing the track title from backend status messages ("Starting…", "Finished…", "Skipped…", "Running FFmpeg…") instead of guessing from the overall percentage. Post-processing ("Running FFmpegExtractAudio…", "moving files") shows 95%, and "Finished" snaps to 100% — no more stuck bars.
+
+**Overall percentage always visible.** During byte-level downloads the overall % is now computed live as `(completedTracks + currentTrackFraction) / total`, so it never freezes. The percentage label is pinned with `flex-shrink: 0` and never gets pushed out by long song titles.
+
 ## 🚀 What's new in 0.3.8
 
 **Video preview now has audio.** Preview extraction restricted to combined formats (video+audio in one stream: 18, 22, 37, 38, 597-600, legacy combined formats) instead of falling back to video-only DASH formats that have no sound.

@@ -206,3 +206,23 @@ pub async fn get_history(app: AppHandle, limit: Option<usize>) -> Result<Vec<His
     let n = limit.unwrap_or(50).min(100);
     Ok(all.into_iter().take(n).collect())
 }
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn get_log_path() -> Result<Option<String>, String> {
+    Ok(crate::logger::log_path().map(|p| p.to_string_lossy().to_string()))
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn log_trace(module: String, msg: String) { crate::logger::log_trace(&module, &msg); }
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn log_debug(module: String, msg: String) { crate::logger::log_debug(&module, &msg); }
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn log_info(module: String, msg: String) { crate::logger::log_info(&module, &msg); }
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn log_warn(module: String, msg: String) { crate::logger::log_warn(&module, &msg); }
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn log_error(module: String, msg: String) { crate::logger::log_error(&module, &msg); }
