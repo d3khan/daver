@@ -14,6 +14,9 @@
     sizeCache: {},
     probeGen: 0,
     preview: { track: null, data: null, mode: "audio", el: null },
+    // Per-track progress for batch downloads
+    trackProgress: {}, // trackId -> { percent, status, title }
+    trackOrder: [], // ordered list of track IDs for display
   };
 
   let syncDeleteCountdown = null;
@@ -123,6 +126,62 @@
     if (summary) summary.textContent = status;
   }
 
+  // Per-track progress UI functions
+  function initTrackProgress(tracks) {
+    state.trackProgress = {};
+    state.trackOrder = tracks.map(t => t.id);
+    const block = $("track-progress-block");
+    const list = $("track-progress-list");
+    const countEl = $("track-progress-count");
+    if (!block || !list) return;
+    if (tracks.length <= 1) { block.hidden = true; return; }
+    block.hidden = false;
+    list.innerHTML = "";
+    tracks.forEach(track => {
+      const item = document.createElement("div");
+      item.className = "track-progress-item";
+      item.dataset.trackId = track.id;
+      item.innerHTML = `
+        <div class="track-progress-item-header">
+          <span class="track-progress-item-title">${track.title || track.id}</span>
+          <span class="track-progress-item-percent">0.00%</span>
+        </div>
+        <div class="track-progress-item-bar"><div class="track-progress-item-fill"></div></div>
+        <div class="track-progress-item-status">Waiting…</div>
+      `;
+      list.appendChild(item);
+    });
+    if (countEl) countEl.textContent = `0 / ${tracks.length}`;
+  }
+
+  function updateTrackProgress(trackId, percent, status) {
+    const track = state.trackProgress[trackId] || { percent: 0, status: "Waiting…" };
+    track.percent = typeof percent === "number" ? percent : track.percent;
+    if (status) track.status = status;
+    state.trackProgress[trackId] = track;
+
+    const item = $(`track-progress-list`)?.querySelector(`[data-track-id="${trackId}"]`);
+    if (!item) return;
+    const fill = item.querySelector(".track-progress-item-fill");
+    const percentEl = item.querySelector(".track-progress-item-percent");
+    const statusEl = item.querySelector(".track-progress-item-status");
+    if (fill) fill.style.width = track.percent + "%";
+    if (percentEl) percentEl.textContent = track.percent.toFixed(2) + "%";
+    if (statusEl) statusEl.textContent = track.status;
+
+    // Update completed count
+    const completed = state.trackOrder.filter(id => (state.trackProgress[id]?.percent || 0) >= 100).length;
+    const countEl = $("track-progress-count");
+    if (countEl) countEl.textContent = `${completed} / ${state.trackOrder.length}`;
+  }
+
+  function resetTrackProgress() {
+    const block = $("track-progress-block");
+    if (block) block.hidden = true;
+    state.trackProgress = {};
+    state.trackOrder = [];
+  }
+
   if (window.__TAURI__ && window.__TAURI__.event) {
     window.__TAURI__.event.listen("download-progress", (event) => {
       const { percent, status } = event.payload || {};
@@ -135,6 +194,24 @@
         else if (s.includes("retry")) addLog(status, "warn");
         else if (s.includes("skip") || s.includes("tag")) addLog(status, "info");
         else if (s.includes("finish") || s.includes("done")) addLog(status, "success");
+        // Update per-track progress from status
+        const tracks = state.selectedTracks || [];
+        if (tracks.length > 1) {
+          // Overall percent maps to track index: (i / total) * 100
+          const total = tracks.length;
+          const i = Math.min(Math.floor((percent || 0) / 100 * total), total - 1);
+          const track = tracks[i];
+          if (track) {
+            let trackPercent = 0;
+            let trackStatus = status;
+            if (s.includes("start")) trackPercent = 0;
+            else if (s.includes("skip")) trackPercent = 100;
+            else if (s.includes("finish") || s.includes("done")) trackPercent = 100;
+            else if (s.includes("retry")) trackPercent = 50;
+            else if (s.includes("converting")) trackPercent = 100;
+            updateTrackProgress(track.id, trackPercent, trackStatus);
+          }
+        }
       }
     });
 
@@ -143,6 +220,11 @@
       const mb = (n) => ((Number(n) || 0) / 1048576).toFixed(1);
       const el = $("progress-title");
       if (el) el.textContent = `${p.title || "Downloading"} — ${mb(p.downloaded)} / ${mb(p.total)} MB (${(p.percent || 0).toFixed(2)}%)`;
+      // Update per-track progress for the currently downloading track
+      if (p.title && state.selectedTracks.length > 1) {
+        const track = state.selectedTracks.find(t => t.title === p.title);
+        if (track) updateTrackProgress(track.id, p.percent || 0, "Downloading…");
+      }
     });
 
     window.__TAURI__.event.listen("download-error", (event) => addLog(event.payload?.error || "Unknown error", "error"));
@@ -755,6 +837,11 @@
     const bar = $("progress-bar");
     const barFill = $("bar-fill");
     if (bar && barFill) { bar.classList.remove("is-empty"); barFill.style.width = "0%"; }
+
+    // Initialize per-track progress for batch downloads
+    if (state.selectedTracks.length > 1) initTrackProgress(state.selectedTracks);
+    else resetTrackProgress();
+
     addLog(`Starting download for ${state.selectedTracks.length} track(s) [${state.mode} / ${state.mediaMode}]...`, "info");
     try {
       await invoke("download_track", {
@@ -772,6 +859,7 @@
       setStatus("error", "Error");
     } finally {
       setRunning(false);
+      resetTrackProgress();
       if (btn) { btn.disabled = false; setMode(); }
       const cBtn2 = $("cancel-btn"); if (cBtn2) { cBtn2.hidden = true; cBtn2.disabled = false; }
     }
@@ -787,6 +875,7 @@
     }
     if (!stopped) addLog("No backend cancel command — the current file may finish.", "warn");
     setStatus("cancelled", "Cancelled");
+    resetTrackProgress();
     if (btn) { btn.hidden = true; btn.disabled = false; }
     const start = $("start-btn"); if (start) start.disabled = false;
     setMode();
