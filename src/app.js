@@ -243,18 +243,19 @@
     if (view === "bulk") {
       if (syncCard) syncCard.style.display = "none";
       const dl = $("mode-download"); if (dl) dl.checked = true;
+      // Force download mode for bulk but don't persist it — restore user's preference when leaving bulk
       state.mode = "download";
-      setMode();
+      setMode(false); // don't persist
       $("bulk-note").textContent = "⚠ Sync is not supported in bulk link mode — bulk always downloads.";
     } else {
       if (syncCard) syncCard.style.display = "";
-      setMode();
+      setMode(); // persist user's actual preference
     }
     if (view === "history") loadHistory();
     updatePreviewBtn();
   }
 
-  function setMode() {
+  function setMode(persist = true) {
     const isSync = $("mode-sync")?.checked;
     state.mode = isSync ? "sync" : "download";
     const downloadCard = $("mode-download")?.closest(".mode-card");
@@ -266,7 +267,7 @@
     if (textEl) textEl.textContent = isSync ? "Compares local files, skips existing tracks, downloads new ones." : "Overwrites existing files and downloads every selected track.";
     if (startBtn) startBtn.textContent = isSync ? "Start sync" : "Start download";
     checkReady();
-    persistSettings();
+    if (persist) persistSettings();
   }
 
   function setMediaMode(mode) {
