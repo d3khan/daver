@@ -15,6 +15,8 @@ A cross-platform desktop app (**Tauri v2 + Rust + Python**) that turns Spotify l
 
 **Overall percentage always visible.** During byte-level downloads the overall % is now computed live as `(completedTracks + currentTrackFraction) / total`, so it never freezes. The percentage label is pinned with `flex-shrink: 0` and never gets pushed out by long song titles.
 
+**Preview no longer fails with "Requested format is not available".** Preview format lists now end in `bestaudio` (which always resolves) instead of `best` (which errors when its top-ranked video formats need a PO token), and each preview mode (audio/video) independently falls back to PO-token extraction on any failure — a video failure no longer kills the audio preview.
+
 ## 🚀 What's new in 0.3.8
 
 **Video preview now has audio.** Preview extraction restricted to combined formats (video+audio in one stream: 18, 22, 37, 38, 597-600, legacy combined formats) instead of falling back to video-only DASH formats that have no sound.

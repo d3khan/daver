@@ -33,19 +33,20 @@ def cmd_playlist(url):
         fail(e)
 
 
+VIDEO_PREVIEW_FORMAT = "22/18/37/38/597/598/599/600/43/34/35/44/45/46/5/6/13/17/best[vcodec!=none][acodec!=none]/bestaudio"
+AUDIO_PREVIEW_FORMAT = "139/140/249/250/251/233/234/599/600/bestaudio"
+
 def _preview_url_fast(target, mode):
     """Fast preview extraction without PO token server."""
     import yt_dlp
     opts = {"quiet": True, "no_warnings": True, "skip_download": True,
             "noplaylist": True, "socket_timeout": 8, "retries": 1, "force_ipv4": True}
-    if mode == "video":
-        # Only combined formats (video+audio in one stream) for preview
-        # 18=360p, 22=720p, 37=1080p, 38=3072p, 597-600=various combined
-        opts["format"] = "22/18/37/38/597/598/599/600/43/34/35/44/45/46/5/6/13/17"
-    else:
-        opts["format"] = "139/140/249/250/251/233/234/599/600"
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(target, download=False)
+    opts["format"] = VIDEO_PREVIEW_FORMAT if mode == "video" else AUDIO_PREVIEW_FORMAT
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(target, download=False)
+    except Exception:
+        return None, None
     if not info:
         return None, None
     url = info.get("url")
@@ -59,17 +60,16 @@ def _preview_url_with_pot(target, mode):
     import yt_dlp
     opts = {"quiet": True, "no_warnings": True, "skip_download": True,
             "noplaylist": True, "socket_timeout": 10, "retries": 1, "force_ipv4": True}
-    if mode == "video":
-        # Only combined formats (video+audio in one stream) for preview
-        opts["format"] = "22/18/37/38/597/598/599/600/43/34/35/44/45/46/5/6/13/17"
-    else:
-        opts["format"] = "139/140/249/250/251/233/234/599/600"
+    opts["format"] = VIDEO_PREVIEW_FORMAT if mode == "video" else AUDIO_PREVIEW_FORMAT
     try:
         opts.update(youtube.runtime_opts())
     except Exception:
         pass
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(target, download=False)
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(target, download=False)
+    except Exception:
+        return None, None
     if not info:
         return None, None
     url = info.get("url")
@@ -84,21 +84,33 @@ def cmd_preview(query, song="", artist="", mode="audio", duration_s=None):
     try:
         target, _ = resolve_download_target(query, song, artist, "audio", duration_s)
         import concurrent.futures
-        
-        # Try fast extraction first (no PO token server)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-            audio_future = executor.submit(_preview_url_fast, target, "audio")
-            video_future = executor.submit(_preview_url_fast, target, "video")
+
+        def _safe(fn, *a):
             try:
-                audio_url, dur = audio_future.result(timeout=10)
-                video_url, _ = video_future.result(timeout=10)
+                return fn(*a)
+            except Exception:
+                return None, None
+
+        def _mode_with_fallback(target, mode):
+            """Try fast extraction, then PO-token extraction, per mode independently."""
+            r = _safe(_preview_url_fast, target, mode)
+            if r and r[0]:
+                return r
+            return _safe(_preview_url_with_pot, target, mode)
+
+        import concurrent.futures
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            audio_future = executor.submit(_mode_with_fallback, target, "audio")
+            video_future = executor.submit(_mode_with_fallback, target, "video")
+            try:
+                audio_url, dur = audio_future.result(timeout=30)
             except concurrent.futures.TimeoutError:
-                # Fast extraction timed out, try with PO token server
-                audio_future = executor.submit(_preview_url_with_pot, target, "audio")
-                video_future = executor.submit(_preview_url_with_pot, target, "video")
-                audio_url, dur = audio_future.result(timeout=20)
-                video_url, _ = video_future.result(timeout=20)
-        
+                audio_url, dur = None, None
+            try:
+                video_url, _ = video_future.result(timeout=30)
+            except concurrent.futures.TimeoutError:
+                video_url = None
+
         if not audio_url and not video_url:
             fail("No preview stream found for that target.")
             return
