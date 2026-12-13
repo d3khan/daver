@@ -29,11 +29,25 @@ def _parse_kind_id(url):
         return m.group(1), m.group(2), u
     return None, None, u
 
-def _artists_from_spotapi(artists_obj):
-    """Convert spotapi Artists object to list of names."""
-    if not artists_obj or not hasattr(artists_obj, 'items'):
-        return []
-    return [a.profile.name for a in artists_obj.items if a.profile and a.profile.name]
+def _artists_from_spotapi(track):
+    """Convert spotapi track object to list of artist names.
+    Handles both TrackDetails (first_artist/other_artists) and PlaylistTrack (artists)."""
+    names = []
+    # PlaylistTrack / AlbumTrack format: track.artists.items
+    if hasattr(track, 'artists') and track.artists and hasattr(track.artists, 'items'):
+        for a in track.artists.items:
+            if a.profile and a.profile.name:
+                names.append(a.profile.name)
+    # TrackDetails format: track.first_artist.items + track.other_artists.items
+    if hasattr(track, 'first_artist') and track.first_artist and hasattr(track.first_artist, 'items'):
+        for a in track.first_artist.items:
+            if a.profile and a.profile.name:
+                names.append(a.profile.name)
+    if hasattr(track, 'other_artists') and track.other_artists and hasattr(track.other_artists, 'items'):
+        for a in track.other_artists.items:
+            if a.profile and a.profile.name:
+                names.append(a.profile.name)
+    return names
 
 def _best_cover_from_images(images):
     """Get best quality cover URL from spotapi Images object."""
@@ -64,13 +78,20 @@ def _duration_ms(track):
         return getattr(track.track_duration, 'total_milliseconds', 0)
     return 0
 
-def _to_track(track, i, folder, page_url, collection_cover=None):
+def _to_track(track, i, folder, page_url, collection_cover=None, album_obj=None):
     """Convert spotapi track to our track format."""
     track_id = track.uri if track.uri.startswith('spotify:') else track.id
     page = "https://open.spotify.com/track/%s" % track.id
-    artists = _artists_from_spotapi(track.artists)
-    album_name = track.album_of_track.name if track.album_of_track else None
-    cover_url = _best_cover(track.album_of_track) if track.album_of_track else None
+    # TrackDetails uses first_artist/other_artists, PlaylistTrack/AlbumTrack uses artists
+    artists = _artists_from_spotapi(track)
+    # AlbumTrack doesn't have album_of_track; use passed album_obj
+    album_name = None
+    cover_url = collection_cover
+    if hasattr(track, 'album_of_track') and track.album_of_track:
+        album_name = track.album_of_track.name
+        cover_url = _best_cover(track.album_of_track)
+    elif album_obj:
+        album_name = album_obj.name
     duration_ms = _duration_ms(track)
     
     return make_track(
@@ -79,7 +100,7 @@ def _to_track(track, i, folder, page_url, collection_cover=None):
         artists=artists or ["Spotify"],
         cover_url=cover_url,
         duration_ms=duration_ms,
-        track_number=(i + 1) if i is not None else None,
+        track_number=getattr(track, 'track_number', (i + 1) if i is not None else None),
         folder_name=folder,
         playlist_url=page_url if folder else None,
         album=album_name,
@@ -99,13 +120,13 @@ async def _fetch_playlist_tracks(playlist_url, folder, page_url, collection_cove
                 i += 1
     return out
 
-async def _fetch_album_tracks(album_url, folder, page_url, collection_cover):
+async def _fetch_album_tracks(album_url, folder, page_url, collection_cover, album_obj):
     """Fetch all tracks from an album."""
     out = []
     i = 0
     async for page in spotapi.Public.get_album_tracks(album_url, limit=50):
         for t in page:
-            out.append(_to_track(t, i, folder, page_url, collection_cover))
+            out.append(_to_track(t, i, folder, page_url, collection_cover, album_obj))
             i += 1
     return out
 
@@ -137,7 +158,7 @@ class SpotifyProvider:
                     folder = album.name or "Spotify Album"
                     collection_cover = _best_cover(album)
                     page_url = "https://open.spotify.com/album/%s" % sid
-                    return await _fetch_album_tracks(url, folder, page_url, collection_cover)
+                    return await _fetch_album_tracks(url, folder, page_url, collection_cover, album)
                 
                 elif kind == "playlist":
                     playlist = await spotapi.Public.get_playlist(url)
