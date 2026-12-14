@@ -258,10 +258,15 @@ def formats(url: str):
 
 
 def fast_formats(url: str):
-    """Fast format extraction without PO token server — for size probing only."""
+    """Fast format extraction for size probing. Uses runtime_opts() so format
+    data includes bitrates/filesizes (needs PO token + cookies for completeness)."""
     opts = {"quiet": True, "no_warnings": True, "skip_download": True,
             "noplaylist": True, "socket_timeout": 8, "retries": 1,
             "extractor_retries": 1, "force_ipv4": True}
+    try:
+        opts.update(runtime_opts())
+    except Exception:
+        pass
     with yt_dlp.YoutubeDL(opts) as ydl:
         return ydl.extract_info(url, download=False)
 

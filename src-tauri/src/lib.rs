@@ -1,4 +1,6 @@
 pub mod batch;
+pub mod log;
+pub mod preview_server;
 pub mod pot_server;
 pub mod commands;
 pub mod download;
@@ -34,6 +36,21 @@ pub fn run() {
             eprintln!("[pot_server] not started (PO tokens disabled)");
         }
         app.manage(std::sync::Mutex::new(_pot));
+
+        // --- file logger: daver_log_<TIMESTAMP>.log beside the exe ---
+        match log::init_logger(app.handle()) {
+            Ok(p) => log::log_info("app", &format!("log file created: {}", p.display())),
+            Err(e) => eprintln!("[logger] init failed: {e}"),
+        }
+        // --- local HTTP server for preview files (bypasses CORS on googlevideo.com) ---
+        match preview_server::PreviewServer::start() {
+            Ok(srv) => {
+                let port = srv.port;
+                app.manage(srv);
+                log::log_info("preview_server", &format!("preview server listening on 127.0.0.1:{port}"));
+            }
+            Err(e) => log::log_error("preview_server", &format!("failed to start: {e}")),
+        }
 
             const EXPIRY_UNIX: u64 = 1_893_456_000;
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -74,6 +91,8 @@ pub fn run() {
             commands::probe_size, commands::resolve_target, commands::download_track, commands::pick_folder,
             commands::get_settings, commands::save_settings, commands::delete_orphaned_files,
             commands::get_preview, commands::get_history,
+            commands::log_trace, commands::log_debug, commands::log_info, commands::log_warn, commands::log_error,
+            commands::get_log_path,
             batch::resume_batch,
         ])
         .run(tauri::generate_context!())

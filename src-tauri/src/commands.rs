@@ -1,7 +1,9 @@
+use crate::log;
 use crate::metadata::TrackMeta;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+use std::time::Duration;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::DialogExt;
 
@@ -159,9 +161,69 @@ pub async fn delete_orphaned_files(files: Vec<String>, state_path: String) -> Re
 
 #[tauri::command(rename_all = "camelCase")]
 pub async fn get_preview(app: AppHandle, query: String, song: String, artist: String, media_mode: Option<String>, duration_s: Option<f64>) -> Result<serde_json::Value, String> {
-    let mode = media_mode.unwrap_or_else(|| "audio".to_string());
+    let _mode = media_mode.unwrap_or_else(|| "audio".to_string());
     let dur = duration_s.map(|d| format!("{}", d)).unwrap_or_default();
-    crate::sidecar::call(&app, "daver-searcher", &["--preview", query.as_str(), song.as_str(), artist.as_str(), mode.as_str(), dur.as_str()]).await
+
+    let server = app.state::<std::sync::Arc<crate::preview_server::PreviewServer>>()
+        .inner().clone();
+
+    let tmp = std::env::temp_dir().join(format!("daver_preview_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).map_err(|e| format!("Cannot create preview temp dir: {e}"))?;
+    let out_dir = tmp.to_string_lossy().to_string();
+
+    let mut audio_url: Option<String> = None;
+    let mut video_url: Option<String> = None;
+    let mut dur_out: Option<f64> = None;
+    let mut target: Option<String> = None;
+
+    for m in ["audio", "video"] {
+        let args = vec![
+            "--preview-file",
+            query.as_str(),
+            song.as_str(),
+            artist.as_str(),
+            m,
+            dur.as_str(),
+            out_dir.as_str(),
+        ];
+        match crate::sidecar::call_with_timeout(&app, "daver-searcher", &args, Duration::from_secs(90)).await {
+            Ok(v) => {
+                if let Some(fp) = v["file_path"].as_str() {
+                    let token = server.register(PathBuf::from(fp));
+                    let url = server.url(&token);
+                    if m == "audio" {
+                        audio_url = Some(url);
+                    } else {
+                        video_url = Some(url);
+                    }
+                }
+                if dur_out.is_none() {
+                    dur_out = v["duration_s"].as_f64();
+                }
+                if target.is_none() {
+                    target = v["target"].as_str().map(|s| s.to_string());
+                }
+            }
+            Err(e) => {
+                log::log_warn("preview", &format!("preview-file {m} failed: {e}"));
+            }
+        }
+    }
+
+    if audio_url.is_none() && video_url.is_none() {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err("No preview could be downloaded for that track.".to_string());
+    }
+
+    let mut result = serde_json::json!({
+        "status": "success",
+        "audio_url": audio_url,
+        "video_url": video_url,
+        "duration_s": dur_out,
+        "target": target,
+    });
+    result["_tmp_dir"] = serde_json::Value::String(out_dir);
+    Ok(result)
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -205,4 +267,24 @@ pub async fn get_history(app: AppHandle, limit: Option<usize>) -> Result<Vec<His
     all.reverse();
     let n = limit.unwrap_or(50).min(100);
     Ok(all.into_iter().take(n).collect())
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn log_trace(module: String, msg: String) { log::log_trace(&module, &msg); }
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn log_debug(module: String, msg: String) { log::log_debug(&module, &msg); }
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn log_info(module: String, msg: String) { log::log_info(&module, &msg); }
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn log_warn(module: String, msg: String) { log::log_warn(&module, &msg); }
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn log_error(module: String, msg: String) { log::log_error(&module, &msg); }
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn get_log_path() -> Result<Option<String>, String> {
+    Ok(log::log_path().map(|p| p.to_string_lossy().to_string()))
 }

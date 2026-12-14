@@ -39,35 +39,10 @@ def _preview_url_fast(target, mode):
     opts = {"quiet": True, "no_warnings": True, "skip_download": True,
             "noplaylist": True, "socket_timeout": 8, "retries": 1, "force_ipv4": True}
     if mode == "video":
-        # Only combined formats (video+audio in one stream) for preview
-        # 18=360p, 22=720p, 37=1080p, 38=3072p, 597-600=various combined
-        opts["format"] = "22/18/37/38/597/598/599/600/43/34/35/44/45/46/5/6/13/17"
+        # Combined formats first (video+audio in one stream), then any format
+        opts["format"] = "best[vcodec!=none][acodec!=none]/best[vcodec!=none]/best"
     else:
-        opts["format"] = "139/140/249/250/251/233/234/599/600"
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(target, download=False)
-    if not info:
-        return None, None
-    url = info.get("url")
-    if not url and info.get("requested_formats"):
-        url = info["requested_formats"][-1].get("url")
-    return url, info.get("duration")
-
-
-def _preview_url_with_pot(target, mode):
-    """Fallback preview extraction with PO token server."""
-    import yt_dlp
-    opts = {"quiet": True, "no_warnings": True, "skip_download": True,
-            "noplaylist": True, "socket_timeout": 10, "retries": 1, "force_ipv4": True}
-    if mode == "video":
-        # Only combined formats (video+audio in one stream) for preview
-        opts["format"] = "22/18/37/38/597/598/599/600/43/34/35/44/45/46/5/6/13/17"
-    else:
-        opts["format"] = "139/140/249/250/251/233/234/599/600"
-    try:
-        opts.update(youtube.runtime_opts())
-    except Exception:
-        pass
+        opts["format"] = "bestaudio[acodec!=none]/bestaudio/best"
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(target, download=False)
     if not info:
@@ -82,9 +57,16 @@ def cmd_preview(query, song="", artist="", mode="audio", duration_s=None):
     """Resolve the download target and return direct low-quality stream URLs
     for both audio and video preview (no download)."""
     try:
-        target, _ = resolve_download_target(query, song, artist, "audio", duration_s)
         import concurrent.futures
-        
+
+        is_youtube = "youtube.com" in (query or "") or "youtu.be" in (query or "") or "music.youtube.com" in (query or "")
+        # For direct YouTube links, resolve with "audio" mode (target is the
+        # direct link). For non-YouTube links (Spotify etc.), resolve with
+        # "video" mode so we get the official music video, not an audio-only
+        # result that lacks proper video formats.
+        resolve_mode = "audio" if is_youtube else "video"
+        target, _ = resolve_download_target(query, song, artist, resolve_mode, duration_s)
+
         # Try fast extraction first (no PO token server)
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
             audio_future = executor.submit(_preview_url_fast, target, "audio")
@@ -106,6 +88,53 @@ def cmd_preview(query, song="", artist="", mode="audio", duration_s=None):
                 target=target)
     except Exception as e:
         fail(e)
+
+
+def cmd_preview_file(query, song="", artist="", mode="audio", duration_s=None, out_dir=None):
+    """Download preview content to a local file and return its path.
+    Merges video+audio with FFmpeg for video previews (bypasses CORS on
+    googlevideo.com URLs and works with DASH-separated streams)."""
+    try:
+        import tempfile
+        import glob
+        import yt_dlp
+
+        target, _ = resolve_download_target(query, song, artist, "audio", duration_s)
+
+        if not out_dir:
+            out_dir = tempfile.mkdtemp(prefix="daver_preview_")
+        os.makedirs(out_dir, exist_ok=True)
+
+        out_tmpl = os.path.join(out_dir, "preview.%(ext)s")
+
+        if mode == "video":
+            fmt = "bv*[height<=360]+ba/bv*+ba/best[vcodec!=none][acodec!=none]/best"
+        else:
+            fmt = "bestaudio[acodec!=none]/bestaudio/best"
+
+        opts = {"quiet": True, "no_warnings": True, "noplaylist": True,
+                "socket_timeout": 20, "retries": 2, "force_ipv4": True,
+                "format": fmt, "outtmpl": out_tmpl,
+                "merge_output_format": "mp4",
+                "overwrites": True}
+        try:
+            opts.update(youtube.runtime_opts())
+        except Exception:
+            pass
+
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(target, download=True)
+            dur = info.get("duration") if info else None
+
+        files = glob.glob(os.path.join(out_dir, "preview.*"))
+        if not files:
+            fail("Preview download produced no file.")
+            return
+        out_path = files[0]
+        success(file_path=out_path, mode=mode, duration_s=dur, target=target)
+    except Exception as e:
+        fail(e)
+
 
 def _norm_vcodec(c):
     c = (c or "").lower()
@@ -293,6 +322,18 @@ def main():
                     a[3] if len(a) > 3 else "",
                     a[4] if len(a) > 4 else "audio",
                     ds)
+    elif a[0] == "--preview-file":
+        ds = None
+        try:
+            ds = float(a[5]) if len(a) > 5 and a[5] else None
+        except Exception:
+            ds = None
+        cmd_preview_file(a[1] if len(a) > 1 else "",
+                         a[2] if len(a) > 2 else "",
+                         a[3] if len(a) > 3 else "",
+                         a[4] if len(a) > 4 else "audio",
+                         ds,
+                         a[6] if len(a) > 6 else None)
 
 if __name__ == "__main__":
     main()

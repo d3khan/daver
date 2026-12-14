@@ -45,6 +45,11 @@
   }
 
   function addLog(message, type = "info") {
+    // Also write to file via Tauri (happens regardless of UI panel)
+    if (window.__TAURI__ && window.__TAURI__.invoke) {
+      const level = type === "error" ? "error" : type === "warn" ? "warn" : "info";
+      window.__TAURI__.invoke("log_" + level, { module: "app", msg: message }).catch(() => {});
+    }
     const list = $("log-lines");
     const empty = $("log-empty");
     if (empty) empty.hidden = true;
@@ -196,9 +201,9 @@
         else if (s.includes("finish") || s.includes("done")) addLog(status, "success");
         // Update per-track progress from status
         const tracks = state.selectedTracks || [];
-        if (tracks.length > 1) {
+        const total = tracks.length;
+        if (total > 0) {
           // Overall percent maps to track index: (i / total) * 100
-          const total = tracks.length;
           const i = Math.min(Math.floor((percent || 0) / 100 * total), total - 1);
           const track = tracks[i];
           if (track) {
@@ -207,8 +212,8 @@
             if (s.includes("start")) trackPercent = 0;
             else if (s.includes("skip")) trackPercent = 100;
             else if (s.includes("finish") || s.includes("done")) trackPercent = 100;
+            else if (s.includes("moving") || s.includes("converting")) trackPercent = 100;
             else if (s.includes("retry")) trackPercent = 50;
-            else if (s.includes("converting")) trackPercent = 100;
             updateTrackProgress(track.id, trackPercent, trackStatus);
           }
         }
@@ -221,7 +226,7 @@
       const el = $("progress-title");
       if (el) el.textContent = `${p.title || "Downloading"} — ${mb(p.downloaded)} / ${mb(p.total)} MB (${(p.percent || 0).toFixed(2)}%)`;
       // Update per-track progress for the currently downloading track
-      if (p.title && state.selectedTracks.length > 1) {
+      if (p.title) {
         const track = state.selectedTracks.find(t => t.title === p.title);
         if (track) updateTrackProgress(track.id, p.percent || 0, "Downloading…");
       }
@@ -905,7 +910,7 @@
     stage.classList.add("is-loading");
     status.className = "preview-status is-loading";
     status.textContent = "Finding preview stream…";
-    state.preview = { track, data: null, mode: "audio", el: null };
+    state.preview = { track, data: null, mode: state.mediaMode, el: null };
     try {
       const r = await invoke("get_preview", {
         query: track.id, song: track.title || "", artist: track.artist || "",
@@ -916,7 +921,7 @@
       stage.classList.remove("is-loading");
       status.className = "preview-status";
       status.textContent = "";
-      setPreviewMode("audio");
+      setPreviewMode(state.mediaMode);
       addLog(`Preview ready: ${track.title}`, "info");
     } catch (e) {
       stage.classList.remove("is-loading");
@@ -929,15 +934,8 @@
   function setPreviewMode(mode) {
     const p = state.preview;
     if (!p.data) return;
-    let url = mode === "video" ? p.data.video_url : p.data.audio_url;
-    let actual = mode;
-    if (!url) {
-      if (mode === "video" && p.data.audio_url) { actual = "audio"; url = p.data.audio_url; }
-      else if (mode === "audio" && p.data.video_url) { actual = "video"; url = p.data.video_url; }
-      else if (p.track && p.track.previewUrl && mode === "audio") { actual = "audio"; url = p.track.previewUrl; }
-    }
-    p.mode = actual;
-    document.querySelectorAll("#preview-switch [data-preview-mode]").forEach(b => b.classList.toggle("is-active", b.dataset.previewMode === actual));
+    const url = mode === "video" ? p.data.video_url : p.data.audio_url;
+    p.mode = mode;
     const stage = $("preview-stage");
     const status = $("preview-status");
     stage.innerHTML = "";
@@ -947,7 +945,7 @@
       return;
     }
     let el;
-    if (actual === "video") {
+    if (mode === "video") {
       el = document.createElement("video");
       el.controls = true; el.src = url; el.preload = "auto";
     } else {
@@ -972,7 +970,7 @@
     status.className = "preview-status";
     const dur = p.data.duration_s ? ` · ${fmtS(p.data.duration_s)}` : "";
     const srcText = p.data.target ? " · " + p.data.target : "";
-    status.textContent = (actual === "video" ? "Video" : "Audio") + " preview" + dur + srcText;
+    status.textContent = (mode === "video" ? "Video" : "Audio") + " preview" + dur + srcText;
   }
 
   function closePreview() {
@@ -1054,8 +1052,6 @@
     $("history-refresh-btn")?.addEventListener("click", loadHistory);
     $("preview-btn")?.addEventListener("click", () => { if (state.selectedTracks.length === 1) openPreview(state.selectedTracks[0]); });
     $("preview-close")?.addEventListener("click", closePreview);
-    $("preview-audio-btn")?.addEventListener("click", () => setPreviewMode("audio"));
-    $("preview-video-btn")?.addEventListener("click", () => setPreviewMode("video"));
     $("mode-download")?.addEventListener("change", setMode);
     $("mode-sync")?.addEventListener("change", setMode);
     document.querySelectorAll("[data-media-mode]").forEach(btn => {

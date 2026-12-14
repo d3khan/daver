@@ -1,8 +1,10 @@
 use serde_json::Value;
 use std::path::PathBuf;
+use std::time::Duration;
 use tauri::AppHandle;
 use tauri_plugin_shell::process::CommandEvent;
 use tauri_plugin_shell::ShellExt;
+use tokio::time::timeout;
 
 pub fn last_json(stdout: &str) -> Value {
     stdout.lines().rev().find(|l| l.trim().starts_with('{'))
@@ -12,6 +14,23 @@ pub fn last_json(stdout: &str) -> Value {
 pub async fn call(app: &AppHandle, name: &str, args: &[&str]) -> Result<Value, String> {
     let cmd = app.shell().sidecar(name).map_err(|e| format!("Sidecar error: {e}"))?;
     let output = cmd.args(args).output().await.map_err(|e| format!("{name} failed: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("{name} failed: {}", String::from_utf8_lossy(&output.stderr)));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let v = last_json(&stdout);
+    if v["status"] == "error" {
+        return Err(v["message"].as_str().unwrap_or("sidecar error").to_string());
+    }
+    Ok(v)
+}
+
+pub async fn call_with_timeout(app: &AppHandle, name: &str, args: &[&str], timeout_dur: Duration) -> Result<Value, String> {
+    let cmd = app.shell().sidecar(name).map_err(|e| format!("Sidecar error: {e}"))?;
+    let output = timeout(timeout_dur, cmd.args(args).output())
+        .await
+        .map_err(|_| format!("{name} timed out after {:?}", timeout_dur))?
+        .map_err(|e| format!("{name} failed: {e}"))?;
     if !output.status.success() {
         return Err(format!("{name} failed: {}", String::from_utf8_lossy(&output.stderr)));
     }
