@@ -53,6 +53,10 @@ def _preview_url_fast(target, mode):
     return url, info.get("duration")
 
 
+def _is_yt_url(u):
+    return any(h in (u or "") for h in ("youtube.com", "youtu.be", "music.youtube.com"))
+
+
 def cmd_preview(query, song="", artist="", mode="audio", duration_s=None):
     """Resolve the download target and return direct low-quality stream URLs
     for both audio and video preview (no download)."""
@@ -99,7 +103,24 @@ def cmd_preview_file(query, song="", artist="", mode="audio", duration_s=None, o
 
         # Resolve with the requested mode so video previews target the
         # official music video instead of an audio-only track.
-        target, _ = resolve_download_target(query, song, artist, mode, duration_s)
+        target, is_direct = resolve_download_target(query, song, artist, mode, duration_s)
+
+        if mode == "video" and is_direct and _is_yt_url(target):
+            # A direct YouTube link may be an Art Track (audio-only upload),
+            # which would render as a static image in video preview. If the
+            # target has no video formats, look up the official music video
+            # by metadata instead.
+            try:
+                info = youtube.fast_formats(target)
+                fmts = (info or {}).get("formats") or []
+                has_video = any((f.get("vcodec") or "none") != "none" and f.get("height") for f in fmts)
+                if not has_video:
+                    human = ("%s %s" % (artist, song)).strip() or query
+                    vid = ytmusic.find_video_id(human, artist, song, duration_s, kind="videos")
+                    if vid:
+                        target = "https://www.youtube.com/watch?v=%s" % vid
+            except Exception:
+                pass
 
         if not out_dir:
             out_dir = tempfile.mkdtemp(prefix="daver_preview_")

@@ -51,6 +51,8 @@ for sc in daver-searcher daver-downloader; do
     --hidden-import brotli
     --hidden-import certifi
     --hidden-import _cffi_backend
+    --hidden-import spotapi
+    --hidden-import wreq
     --exclude-module gi
     --exclude-module tkinter)
   if [[ "$OSTYPE" == "msys" || "$OSTYPE" == "win32" || "$(uname -s)" == MINGW* ]]; then ARGS+=(--version-file "$VF"); fi
