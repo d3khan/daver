@@ -59,12 +59,9 @@ def cmd_preview(query, song="", artist="", mode="audio", duration_s=None):
     try:
         import concurrent.futures
 
-        is_youtube = "youtube.com" in (query or "") or "youtu.be" in (query or "") or "music.youtube.com" in (query or "")
-        # For direct YouTube links, resolve with "audio" mode (target is the
-        # direct link). For non-YouTube links (Spotify etc.), resolve with
-        # "video" mode so we get the official music video, not an audio-only
-        # result that lacks proper video formats.
-        resolve_mode = "audio" if is_youtube else "video"
+        # Honor the requested preview mode: a video preview must resolve the
+        # official music video target, not an audio-only result / Art Track.
+        resolve_mode = mode
         target, _ = resolve_download_target(query, song, artist, resolve_mode, duration_s)
 
         # Try fast extraction first (no PO token server)
@@ -98,8 +95,11 @@ def cmd_preview_file(query, song="", artist="", mode="audio", duration_s=None, o
         import tempfile
         import glob
         import yt_dlp
+        from core import ffmpeg
 
-        target, _ = resolve_download_target(query, song, artist, "audio", duration_s)
+        # Resolve with the requested mode so video previews target the
+        # official music video instead of an audio-only track.
+        target, _ = resolve_download_target(query, song, artist, mode, duration_s)
 
         if not out_dir:
             out_dir = tempfile.mkdtemp(prefix="daver_preview_")
@@ -108,7 +108,14 @@ def cmd_preview_file(query, song="", artist="", mode="audio", duration_s=None, o
         out_tmpl = os.path.join(out_dir, "preview.%(ext)s")
 
         if mode == "video":
-            fmt = "bv*[height<=360]+ba/bv*+ba/best[vcodec!=none][acodec!=none]/best"
+            # Prefer a combined video+audio stream first — picking a video-only
+            # "stream" here can land on an Art Track with a still image.
+            fmt = (
+                "best[vcodec!=none][acodec!=none][height<=360]/"
+                "best[vcodec!=none][acodec!=none]/"
+                "bv*[height<=360]+ba/"
+                "best"
+            )
         else:
             fmt = "bestaudio[acodec!=none]/bestaudio/best"
 
@@ -119,6 +126,16 @@ def cmd_preview_file(query, song="", artist="", mode="audio", duration_s=None, o
                 "overwrites": True}
         try:
             opts.update(youtube.runtime_opts())
+        except Exception:
+            pass
+
+        # The bv+ba merge fallback needs FFmpeg on hand.
+        try:
+            ff = ffmpeg.find_bundled()
+            if ff:
+                staged = ffmpeg.prepare(ff)
+                if staged:
+                    opts["ffmpeg_location"] = staged
         except Exception:
             pass
 
@@ -183,7 +200,18 @@ def _combine(v_bytes, v_kind, a_bytes, a_kind):
 
 def cmd_formats(url, quality="best", fast=False):
     try:
-        info = youtube.fast_formats(url) if fast else youtube.formats(url)
+        info = None
+        if fast:
+            # Fast extraction is fragile (PO-token / restriction dependent):
+            # fall back to the full extraction whenever it yields nothing.
+            try:
+                info = youtube.fast_formats(url)
+            except Exception:
+                info = None
+            if not info or not (info.get("formats") or []):
+                info = youtube.formats(url)
+        else:
+            info = youtube.formats(url)
         dur  = info.get("duration") or 0
         fmts = info.get("formats") or []
         cap  = formats.height_cap(quality)
@@ -229,7 +257,7 @@ def cmd_formats(url, quality="best", fast=False):
                         "size_bytes": total, "size_kind": kind,
                     })
 
-            elif ac not in (None, "none") and vc in (None, "none") and ext in ("m4a", "webm"):
+            elif ac not in (None, "none") and vc in (None, "none") and ext in ("m4a", "mp4", "webm", "ogg", "opus"):
                 codec = _norm_acodec(ac)
                 abr   = int(f.get("abr") or f.get("tbr") or 0)
                 key   = (abr, codec)
@@ -247,6 +275,15 @@ def cmd_formats(url, quality="best", fast=False):
         video_rows.sort(key=lambda r: r["height"], reverse=True)
         audio_rows.sort(key=lambda r: r["abr"], reverse=True)
 
+        # Never hand the UI an empty audio list when video tiers exist —
+        # emit one audio row with unknown size so the dropdown stays usable.
+        if not audio_rows and video_rows:
+            audio_rows.append({
+                "type": "audio", "height": 0, "abr": 0,
+                "acodec": "unknown", "ext": "",
+                "size_bytes": 0, "size_kind": "unknown",
+            })
+
         if unknown_rows:
             warn("%d video tier(s) have no size data — marked unknown, not guessed" % unknown_rows)
 
@@ -261,7 +298,7 @@ def cmd_formats(url, quality="best", fast=False):
         fail(e)
 
 
-def _formats_bounded(url, quality="best", seconds=15, fast=False):
+def _formats_bounded(url, quality="best", seconds=25, fast=False):
     """Always emit a result or a failure within `seconds` so the UI never hangs."""
     import threading
     done = threading.Event()
@@ -275,11 +312,12 @@ def _formats_bounded(url, quality="best", seconds=15, fast=False):
     threading.Thread(target=work, daemon=True).start()
     if not done.wait(seconds):
         fail("size probe timed out after %ss (YouTube slow or rate-limited)" % seconds)
+    # Normal exit path: the JSON result is already flushed by emit();
+    # os._exit() here could kill the sidecar before stdout is drained.
     try:
         sys.stdout.flush()
     except Exception:
         pass
-    os._exit(0)
 
 
 def main():

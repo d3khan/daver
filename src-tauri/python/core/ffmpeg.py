@@ -8,6 +8,32 @@ def cache_dir() -> str:
         return os.path.join(base, "daver", "ffmpeg")
     return os.path.join(os.path.expanduser("~/.cache"), "daver")
 
+def find_bundled() -> str:
+    """Locate the bundled daver-ffmpeg sidecar (dev tree or frozen exe dir)."""
+    import glob
+    import sys
+    here = os.path.dirname(os.path.abspath(__file__))
+    root = os.path.dirname(os.path.dirname(here))
+    try:
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+    except Exception:
+        exe_dir = ""
+    roots = [exe_dir, os.path.join(exe_dir, "binaries"),
+             os.path.join(root, "binaries"),
+             os.path.join(os.getcwd(), "src-tauri", "binaries")]
+    exact = "daver-ffmpeg.exe" if os.name == "nt" else "daver-ffmpeg"
+    for r in roots:
+        if not r:
+            continue
+        p = os.path.join(r, exact)
+        if os.path.isfile(p):
+            return p
+        for g in glob.glob(os.path.join(r, "daver-ffmpeg*")):
+            if os.path.isfile(g):
+                return g
+    return ""
+
+
 def prepare(ffmpeg_path: str) -> Optional[str]:
     if not ffmpeg_path or not os.path.exists(ffmpeg_path):
         return None

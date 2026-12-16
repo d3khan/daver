@@ -161,7 +161,7 @@ pub async fn delete_orphaned_files(files: Vec<String>, state_path: String) -> Re
 
 #[tauri::command(rename_all = "camelCase")]
 pub async fn get_preview(app: AppHandle, query: String, song: String, artist: String, media_mode: Option<String>, duration_s: Option<f64>) -> Result<serde_json::Value, String> {
-    let _mode = media_mode.unwrap_or_else(|| "audio".to_string());
+    let mode = media_mode.unwrap_or_else(|| "audio".to_string());
     let dur = duration_s.map(|d| format!("{}", d)).unwrap_or_default();
 
     let server = app.state::<std::sync::Arc<crate::preview_server::PreviewServer>>()
@@ -171,12 +171,15 @@ pub async fn get_preview(app: AppHandle, query: String, song: String, artist: St
     std::fs::create_dir_all(&tmp).map_err(|e| format!("Cannot create preview temp dir: {e}"))?;
     let out_dir = tmp.to_string_lossy().to_string();
 
+    // Generate only the requested preview first; try the other mode only as a
+    // fallback when the requested one fails.
+    let order: Vec<&str> = if mode == "video" { vec!["video", "audio"] } else { vec!["audio", "video"] };
     let mut audio_url: Option<String> = None;
     let mut video_url: Option<String> = None;
     let mut dur_out: Option<f64> = None;
     let mut target: Option<String> = None;
 
-    for m in ["audio", "video"] {
+    for m in order {
         let args = vec![
             "--preview-file",
             query.as_str(),
@@ -196,13 +199,15 @@ pub async fn get_preview(app: AppHandle, query: String, song: String, artist: St
                     } else {
                         video_url = Some(url);
                     }
+                    if dur_out.is_none() {
+                        dur_out = v["duration_s"].as_f64();
+                    }
+                    if target.is_none() {
+                        target = v["target"].as_str().map(|s| s.to_string());
+                    }
+                    break;
                 }
-                if dur_out.is_none() {
-                    dur_out = v["duration_s"].as_f64();
-                }
-                if target.is_none() {
-                    target = v["target"].as_str().map(|s| s.to_string());
-                }
+                log::log_warn("preview", &format!("preview-file {m} produced no file"));
             }
             Err(e) => {
                 log::log_warn("preview", &format!("preview-file {m} failed: {e}"));
@@ -217,9 +222,9 @@ pub async fn get_preview(app: AppHandle, query: String, song: String, artist: St
 
     let mut result = serde_json::json!({
         "status": "success",
-        "audio_url": audio_url,
-        "video_url": video_url,
-        "duration_s": dur_out,
+        "audioUrl": audio_url,
+        "videoUrl": video_url,
+        "durationS": dur_out,
         "target": target,
     });
     result["_tmp_dir"] = serde_json::Value::String(out_dir);

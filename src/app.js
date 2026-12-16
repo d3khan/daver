@@ -499,10 +499,11 @@
           mediaMode: state.mediaMode, durationS: (t.durationMs || 0) / 1000
         });
         if (tr && tr.target && YT_RE.test(tr.target)) probeUrl = tr.target;
-        else { state.sizeCache[t.id] = []; return; }
-      } catch (e) { state.sizeCache[t.id] = []; return; }
+        else { delete state.sizeCache[t.id]; return; }
+      } catch (e) { delete state.sizeCache[t.id]; return; }
     }
-    if (state.sizeCache[t.id]) return;
+    const cached = state.sizeCache[t.id];
+    if (Array.isArray(cached) && cached.length > 0) return;
     try {
       const r = await invoke("probe_size", { url: probeUrl, quality: "best", fast: true });
       // Only honour probeGen cancellation when explicitly passed (single-track probes)
@@ -510,13 +511,16 @@
       state.sizeCache[t.id] = (r && r.qualities) || [];
       addLog("Priced: " + (t.title || t.id) + " (" + ((r && r.qualities) || []).length + " formats)", "info");
     } catch (e) {
-      if (gen === undefined || gen === state.probeGen) { state.sizeCache[t.id] = []; addLog("Size probe failed: " + (t.title || t.id), "warn"); }
+      if (gen === undefined || gen === state.probeGen) { delete state.sizeCache[t.id]; addLog("Size probe failed: " + (t.title || t.id), "warn"); }
     }
   }
 
   async function probeAll(tracks) {
     const all = (tracks || []).filter(t => t && t.id);
-    const list = all.filter(t => !state.sizeCache[t.id]);
+    const list = all.filter(t => {
+      const cached = state.sizeCache[t.id];
+      return !(Array.isArray(cached) && cached.length > 0);
+    });
     let done = 0;
     const total = all.length; // show progress against ALL tracks, not just uncached
     const worker = async () => {
@@ -656,7 +660,7 @@
       info.appendChild(meta);
       card.appendChild(img);
       card.appendChild(info);
-      if (showPreview && track.previewUrl) {
+      if (showPreview) {
         const btn = document.createElement("button");
         btn.className = "result-preview-btn";
         btn.type = "button";
@@ -707,23 +711,39 @@
         else { fallback("no YouTube target found"); return; }
       } catch (e) { fallback("target resolve failed: " + e); return; }
     }
-    const timer = new Promise(res => setTimeout(() => res({ __timeout: true }), 15000));
+    // Must outlast the backend probe bound (25s) so we never race its timeout.
+    const timer = new Promise(res => setTimeout(() => res({ __timeout: true }), 30000));
     let r;
     try {
       r = await Promise.race([
-        invoke("probe_size", { url: probeUrl, quality: "best", fast: true }),
+        invoke("probe_size", { url: probeUrl, quality: "best" }),
         timer
       ]);
     } catch (e) { fallback("failed: " + e); return; }
     if (gen !== state.probeGen) return;
-    if (r && r.__timeout) { fallback("timed out after 15s"); return; }
+    if (r && r.__timeout) { fallback("timed out after 30s"); return; }
     const qs = (r && r.qualities) || [];
     const rows = qs.filter(q => mode === "audio"
       ? (q.type === "audio" || (!q.height && (q.vcodec === "none" || !q.vcodec)))
       : (q.type === "video" || q.height > 0));
     if (!rows.length) { fallback("no " + label + " formats returned"); return; }
+    // One option per quality+codec: keep the best row (largest known size) for each.
+    const unique = new Map();
+    for (const q of rows) {
+      const key = mode === "audio"
+        ? `${q.abr || 0}|${q.acodec || q.ext || "?"}`
+        : `${q.height || 0}|${q.vcodec || "?"}`;
+      const previous = unique.get(key);
+      if (
+        !previous ||
+        (q.size_bytes && !previous.size_bytes) ||
+        (Number(q.size_bytes) > Number(previous.size_bytes))
+      ) {
+        unique.set(key, q);
+      }
+    }
     let html = '<option value="">Select quality…</option>';
-    rows.forEach(q => {
+    for (const q of unique.values()) {
       const bytes = Number(q.size_bytes) || 0;
       const mb = bytes ? (bytes / 1048576).toFixed(1) + " MB" : "size unknown";
       const sz = (bytes && q.size_kind === "estimate") ? "≈ " + mb : mb;
@@ -735,7 +755,7 @@
         html += '<option value="' + String(q.height) + '">' + (q.height || "?") + "p" + fps +
           " · " + (q.vcodec || "codec unknown") + " · " + sz + "</option>";
       }
-    });
+    }
     if (state.sizeCache) { state.sizeCache[track.id] = qs; saveSizeCache(); }
     finish(html);
   }
@@ -750,18 +770,21 @@
     if (typeof probeAll === "function") { await probeAll(tracks); }
     const qualityMap = new Map();
     tracks.forEach(track => {
-      if (state.sizeCache[track.id] && Array.isArray(state.sizeCache[track.id])) {
-        state.sizeCache[track.id].forEach(q => {
+      const cached = state.sizeCache[track.id];
+      if (cached && Array.isArray(cached) && cached.length) {
+        cached.forEach(q => {
           const key = state.mediaMode === "video" ? q.height : q.abr;
           if (!key) return;
           const codec = q.vcodec || q.acodec || q.ext || "?";
           if (!qualityMap.has(key)) {
-            qualityMap.set(key, { key, codec, totalSize: 0, trackCount: 0, est: false });
+            qualityMap.set(key, { key, codec, trackIds: new Set(), totalSize: 0, est: false });
           }
           const entry = qualityMap.get(key);
-          entry.trackCount++;
+          // Count a track only when the probe actually produced a size,
+          // and only once per track even if several rows share the quality.
           if (q.size_bytes) {
-            entry.totalSize += q.size_bytes;
+            entry.trackIds.add(track.id);
+            entry.totalSize += Number(q.size_bytes);
             if (q.size_kind === "estimate") entry.est = true;
           }
           // Prefer a non-"?" codec for display
@@ -776,12 +799,12 @@
       updateTotal();
       return;
     }
-    // Find quality with max trackCount, tie-break by higher quality (key)
+    // Find quality with the most successfully-probed tracks, tie-break by higher quality (key)
     let bestKey = null, bestCount = -1, bestQuality = -1;
     qualityMap.forEach((v, k) => {
       const keyNum = Number(k);
-      if (v.trackCount > bestCount || (v.trackCount === bestCount && keyNum > bestQuality)) {
-        bestCount = v.trackCount;
+      if (v.trackIds.size > bestCount || (v.trackIds.size === bestCount && keyNum > bestQuality)) {
+        bestCount = v.trackIds.size;
         bestQuality = keyNum;
         bestKey = k;
       }
@@ -792,10 +815,10 @@
     const opt = document.createElement("option");
     if (state.mediaMode === "video") {
       opt.value = best.key;
-      opt.textContent = `${best.key}p · ${best.codec} · ${sizeStr} total (${best.trackCount}/${tracks.length} tracks)`;
+      opt.textContent = `${best.key}p · ${best.codec} · ${sizeStr} total (${best.trackIds.size}/${tracks.length} tracks)`;
     } else {
       opt.value = best.key;
-      opt.textContent = `${best.key}kbps · ${best.codec} · ${sizeStr} total (${best.trackCount}/${tracks.length} tracks)`;
+      opt.textContent = `${best.key}kbps · ${best.codec} · ${sizeStr} total (${best.trackIds.size}/${tracks.length} tracks)`;
     }
     opt.selected = true;
     sel.appendChild(opt);
@@ -934,14 +957,15 @@
   function setPreviewMode(mode) {
     const p = state.preview;
     if (!p.data) return;
-    const url = mode === "video" ? p.data.video_url : p.data.audio_url;
+    // Never cross-fallback: a video preview must not play the audio stream.
+    const url = mode === "video" ? p.data.videoUrl : p.data.audioUrl;
     p.mode = mode;
     const stage = $("preview-stage");
     const status = $("preview-status");
     stage.innerHTML = "";
     if (!url) {
       status.className = "preview-status is-error";
-      status.textContent = "No " + mode + " preview stream available.";
+      status.textContent = (mode === "video" ? "Video" : "Audio") + " preview unavailable.";
       return;
     }
     let el;
@@ -968,7 +992,7 @@
     });
     el.play().catch(() => {});
     status.className = "preview-status";
-    const dur = p.data.duration_s ? ` · ${fmtS(p.data.duration_s)}` : "";
+    const dur = p.data.durationS ? ` · ${fmtS(p.data.durationS)}` : "";
     const srcText = p.data.target ? " · " + p.data.target : "";
     status.textContent = (mode === "video" ? "Video" : "Audio") + " preview" + dur + srcText;
   }
