@@ -28,6 +28,28 @@
   const $ = (id) => document.getElementById(id);
   const invoke = (cmd, args) => window.__TAURI__?.core?.invoke(cmd, args || {});
 
+  // Action tokens: every user-initiated async action (search / resolve /
+  // download) takes a monotonically increasing token. A stale action that is
+  // still in flight sees its token go stale and bails out instead of letting an
+  // old result win over a newer one.
+  let actionSeq = 0;
+
+  async function beginAction() {
+    const token = ++actionSeq;
+    // Cancel any running download / job (no-op when the backend has no cancel
+    // command; the token + probeGen checks below are what actually invalidate).
+    try { await invoke("cancel_job"); } catch (_) {}
+    // Invalidate in-flight probes.
+    state.probeGen++;
+    // Close any preview.
+    closePreview();
+    return token;
+  }
+
+  function isCurrentAction(token) {
+    return token === actionSeq;
+  }
+
   function fmtMs(ms) {
     if (!ms) return "";
     const m = Math.floor(ms / 60000);
@@ -399,8 +421,13 @@
     const startBtn = $("start-btn");
     const sel = $("quality-select");
     if (!startBtn) return;
-    const hasQuality = sel.value && sel.value !== "";
-    startBtn.disabled = !(state.folder && state.selectedTracks.length > 0 && hasQuality);
+    const tracks = state.selectedTracks || [];
+    // A quality is only required for a single standalone track. Album /
+    // playlist sets and multi-track selections may start without one.
+    const isAlbumOrPlaylist = tracks.some(t => Boolean(t.folderName));
+    const needsQuality = tracks.length === 1 && !isAlbumOrPlaylist;
+    const hasQuality = !needsQuality || Boolean(sel && sel.value);
+    startBtn.disabled = !(state.folder && tracks.length > 0 && hasQuality);
     updatePreviewBtn();
     updateStats();
   }
@@ -536,6 +563,7 @@
   }
 
   async function probeAll(tracks) {
+    const gen = state.probeGen;
     const all = (tracks || []).filter(t => t && t.id);
     const list = all.filter(t => {
       const cached = state.sizeCache[t.id];
@@ -580,6 +608,7 @@
       const urls = ids.map(id => urlOf.get(id));
       try {
         const res = await invoke("probe_sizes", { urls, quality: "best", fast: true });
+        if (gen !== state.probeGen) return;
         const map = (res && res.results) || {};
         ids.forEach(id => {
           const entry = map[urlOf.get(id)];
@@ -612,12 +641,14 @@
   async function resolveSingle(query) {
     const container = $("search-results");
     if (!container) return [];
+    const token = await beginAction();
     container.hidden = false;
     container.innerHTML = '<div class="results-empty">Searching…</div>';
     try {
       const isLink = /^(https?:\/\/|spotify:)/i.test(query);
       const payload = isLink ? query : `daver:${state.mediaMode}:${query}`;
       const results = await invoke("resolve_input", { input: payload, mediaMode: state.mediaMode });
+      if (!isCurrentAction(token)) return [];
 
       if (!results || results.length === 0) {
         container.innerHTML = '<div class="results-empty">No results found.</div>';
@@ -654,22 +685,34 @@
       textarea.value.split("\n").map(l => l.trim()).filter(Boolean)
     ));
     if (!links.length) return [];
+    const token = await beginAction();
     container.hidden = false;
     container.innerHTML = '<div class="results-empty">Resolving ' + links.length + ' link(s)…</div>';
     addLog("Resolving " + links.length + " link(s)...", "info");
     try {
       const all = await invoke("resolve_bulk_input", { inputs: links, mediaMode: state.mediaMode });
-      if (!all || !all.length) {
+      if (!isCurrentAction(token)) return [];
+      // Flatten any nested playlist items before dedupe. The backend usually
+      // returns a flat list, but stay defensive about the shape.
+      const flat = [];
+      for (const item of all || []) {
+        if (item && Array.isArray(item.tracks)) flat.push(...item.tracks);
+        else if (item) flat.push(item);
+      }
+      const seen = new Set();
+      const deduped = flat.filter(t => t && t.id && !seen.has(t.id) && seen.add(t.id));
+      if (!deduped.length) {
         container.innerHTML = '<div class="results-empty">No results found for any link.</div>';
         return [];
       }
-      const seen = new Set();
-      const deduped = all.filter(t => t && t.id && !seen.has(t.id) && seen.add(t.id));
       addLog("Resolved " + deduped.length + " track(s) from " + links.length + " link(s).", "success");
       state.selectedTracks = deduped;
-      renderResults(deduped, container, { bulk: true });
+      renderResults(deduped, container, { bulk: true, preview: true });
+      // Populate the bulk dropdown (which probes) before enabling Start so the
+      // quality/size state is settled when checkReady() runs.
+      await populateBulkDropdown(deduped);
+      updateStats();
       checkReady();
-      if (deduped.length > 0) await populateBulkDropdown(deduped);
       return deduped;
     } catch (e) {
       container.innerHTML = `<div class="results-empty">Bulk resolve error: ${e}</div>`;
@@ -702,7 +745,9 @@
     const grid = document.createElement("div");
     grid.className = "results-grid";
     const isPlaylistSet = results.some(r => Boolean(r.folderName));
-    const showPreview = opts.preview && state.view === "single";
+    // Preview buttons are opt-out, not opt-in: bulk and playlist results get
+    // them too unless a caller explicitly passes preview:false.
+    const showPreview = opts.preview !== false;
     results.forEach((track, idx) => {
       const card = document.createElement("div");
       card.className = "result-card";
@@ -755,6 +800,46 @@
     container.hidden = false;
   }
 
+  function rowsForMode(qualities, mode) {
+    return (qualities || []).filter(q =>
+      mode === "video"
+        ? q.type === "video" || Number(q.height) > 0
+        : q.type === "audio"
+    );
+  }
+
+  function qualityKey(mode, q) {
+    // Group by quality only; renderQualityOptions keeps the largest size when
+    // the same quality appears with different codecs/containers.
+    return mode === "video" ? `h:${q.height || 0}` : `a:${q.abr || 0}`;
+  }
+
+  function renderQualityOptions(sel, rows, mode) {
+    const best = new Map();
+    for (const q of rows) {
+      const key = qualityKey(mode, q);
+      const prev = best.get(key);
+      if (!prev || (Number(q.size_bytes) || 0) > (Number(prev.size_bytes) || 0)) {
+        best.set(key, q);
+      }
+    }
+    const list = [...best.values()].sort((a, b) =>
+      mode === "video"
+        ? (Number(b.height) || 0) - (Number(a.height) || 0)
+        : (Number(b.abr) || 0) - (Number(a.abr) || 0)
+    );
+    sel.innerHTML = list.map(q => {
+      const label = mode === "video"
+        ? `${q.height || "?"}p${q.fps ? ` ${q.fps}fps` : ""}`
+        : `${q.abr || "?"} kbps`;
+      return `<option value="${mode === "video" ? q.height : q.abr}">${label} · ${sizeStr(q.size_bytes, q.size_kind === "estimate")}</option>`;
+    }).join("");
+    if (list.length) {
+      sel.value = String(mode === "video" ? list[0].height : list[0].abr);
+    }
+    return list.length;
+  }
+
   async function populateQualityDropdown(track) {
     const sel = $("quality-select");
     if (!sel) return;
@@ -764,19 +849,36 @@
     const gen = ++state.probeGen;
     const mode = state.mediaMode;
     const label = mode === "video" ? "video" : "audio";
-    sel.innerHTML = '<option value="">Checking sizes…</option>';
-    sel.disabled = true;
-    const finish = (html) => {
-      if (gen !== state.probeGen) return;
-      sel.innerHTML = html;
-      sel.disabled = false;
+    const wire = () => {
       sel.addEventListener("change", checkReady);
-      if (typeof updateTotal === "function") { sel.addEventListener("change", updateTotal); updateTotal(); }
+      sel.addEventListener("change", updateTotal);
+      updateTotal();
       checkReady();
     };
-    const fallback = (why) => {
-      finish('<option value="best">Best available ' + label + ' · size unknown</option>');
+
+    // Cache-first: reuse the rows probeAll()/probe_sizes already produced so a
+    // successful batch probe is never shadowed by a second, independent probe
+    // that can time out and render the "size unknown" fallback.
+    const cached = state.sizeCache[track.id];
+    if (Array.isArray(cached) && cached.length) {
+      const rows = rowsForMode(cached, mode);
+      if (rows.length) {
+        renderQualityOptions(sel, rows, mode);
+        sel.disabled = false;
+        wire();
+        return;
+      }
+    }
+
+    sel.innerHTML = '<option value="">Checking sizes…</option>';
+    sel.disabled = true;
+    const fallback = () => {
+      if (gen !== state.probeGen) return;
+      sel.innerHTML = '<option value="best">Best available ' + label + ' · size unknown</option>';
+      sel.disabled = false;
+      wire();
     };
+
     let probeUrl = track.id;
     if (!YT_RE.test(track.id)) {
       try {
@@ -785,56 +887,37 @@
           mediaMode: state.mediaMode, durationS: (track.durationMs || 0) / 1000
         });
         if (tr && tr.target && YT_RE.test(tr.target)) probeUrl = tr.target;
-        else { fallback("no YouTube target found"); return; }
-      } catch (e) { fallback("target resolve failed: " + e); return; }
+        else { fallback(); return; }
+      } catch (e) { fallback(); return; }
     }
     // Must outlast the backend probe bound (25s) so we never race its timeout.
     const timer = new Promise(res => setTimeout(() => res({ __timeout: true }), 30000));
     let r;
     try {
       r = await Promise.race([
-        invoke("probe_size", { url: probeUrl, quality: "best" }),
+        invoke("probe_size", { url: probeUrl, quality: "best", fast: true }),
         timer
       ]);
-    } catch (e) { fallback("failed: " + e); return; }
+    } catch (e) { fallback(); return; }
     if (gen !== state.probeGen) return;
-    if (r && r.__timeout) { fallback("timed out after 30s"); return; }
-    const qs = (r && r.qualities) || [];
-    const rows = qs.filter(q => mode === "audio"
-      ? (q.type === "audio" || (!q.height && (q.vcodec === "none" || !q.vcodec)))
-      : (q.type === "video" || q.height > 0));
-    if (!rows.length) { fallback("no " + label + " formats returned"); return; }
-    // One option per quality+codec: keep the best row (largest known size) for each.
-    const unique = new Map();
-    for (const q of rows) {
-      const key = mode === "audio"
-        ? `${q.abr || 0}|${q.acodec || q.ext || "?"}`
-        : `${q.height || 0}|${q.vcodec || "?"}`;
-      const previous = unique.get(key);
-      if (
-        !previous ||
-        (q.size_bytes && !previous.size_bytes) ||
-        (Number(q.size_bytes) > Number(previous.size_bytes))
-      ) {
-        unique.set(key, q);
-      }
+    if (r && r.__timeout) { fallback(); return; }
+    let qs = (r && r.qualities) || [];
+    // Fast probe returned nothing -> retry the full probe once.
+    if (!qs.length) {
+      try {
+        const r2 = await invoke("probe_size", { url: probeUrl, quality: "best", fast: false });
+        if (gen !== state.probeGen) return;
+        qs = (r2 && r2.qualities) || [];
+      } catch (e) { /* keep whatever we have */ }
     }
-    let html = '<option value="">Select quality…</option>';
-    for (const q of unique.values()) {
-      const bytes = Number(q.size_bytes) || 0;
-      const mb = bytes ? (bytes / 1048576).toFixed(1) + " MB" : "size unknown";
-      const sz = (bytes && q.size_kind === "estimate") ? "≈ " + mb : mb;
-      if (mode === "audio") {
-        html += '<option value="' + String(q.abr || "best") + '">' + (q.abr || "?") +
-          " kbps · " + (q.acodec || q.ext || "codec unknown") + " · " + sz + "</option>";
-      } else {
-        const fps = (q.fps || 0) > 30 ? String(q.fps) : "";
-        html += '<option value="' + String(q.height) + '">' + (q.height || "?") + "p" + fps +
-          " · " + (q.vcodec || "codec unknown") + " · " + sz + "</option>";
-      }
-    }
-    if (state.sizeCache) { state.sizeCache[track.id] = qs; saveSizeCache(); }
-    finish(html);
+    state.sizeCache[track.id] = qs;
+    saveSizeCache();
+    const rows = rowsForMode(qs, mode);
+    if (!rows.length) { fallback(); return; }
+    if (gen !== state.probeGen) return;
+    renderQualityOptions(sel, rows, mode);
+    sel.disabled = false;
+    wire();
   }
 
   async function populateBulkDropdown(tracks) {
@@ -931,6 +1014,10 @@
       }
     }
     if (state.selectedTracks.length === 0) return addLog("Search for and pick a song first.", "error");
+    // A download is starting: cancel/invalidate anything still in flight so a
+    // stale result cannot win over this job.
+    const token = await beginAction();
+    if (!isCurrentAction(token)) return;
     const selectedQuality = $("quality-select")?.value || "best";
     const btn = $("start-btn");
     if (btn) { btn.disabled = true; btn.textContent = "Processing…"; }
@@ -957,9 +1044,11 @@
         quality: selectedQuality,
         bulk: state.view === "bulk"
       });
+      if (!isCurrentAction(token)) return;
       setStatus("done", "Done");
       addLog("All done.", "success");
     } catch (e) {
+      if (!isCurrentAction(token)) return;
       addLog("Download failed: " + e, "error");
       setStatus("error", "Error");
     } finally {
@@ -1193,7 +1282,9 @@
     });
     initTheme();
     loadSizeCache();
-    setActivityOpen(true);
+    // The download-progress panel starts collapsed; it re-opens automatically
+    // when a job actually starts (see startJob).
+    setActivityOpen(false);
     setView("single");
     setMode();
     loadSettings();

@@ -176,13 +176,13 @@
     </main>
 
     <!-- ============ Activity bar ============ -->
-    <div class="activity-bar" id="activity-bar">
-      <button type="button" class="activity-toggle" id="activity-toggle" aria-expanded="true" aria-controls="activity-body">
+    <div class="activity-bar is-collapsed" id="activity-bar">
+      <button type="button" class="activity-toggle" id="activity-toggle" aria-expanded="false" aria-controls="activity-body">
         <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
         <span class="activity-summary" id="activity-summary">No job running</span>
         <div class="activity-mini-bar"><div class="activity-mini-fill" id="activity-mini-fill"></div></div>
       </button>
-      <div class="activity-body" id="activity-body">
+      <div class="activity-body" id="activity-body" hidden>
         <div class="progress-block" role="status" aria-live="polite">
           <div class="progress-head">
             <span class="phase-chip" id="phase-chip">Waiting</span>

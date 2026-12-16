@@ -265,9 +265,11 @@ def _build_qualities(info, quality="best"):
         if vc not in (None, "none") and h:
             codec = _norm_vcodec(vc)
             codecs_seen.add(codec)
+            # Do not discard non-AVC codecs. Prefer AVC when ranking, but keep
+            # VP9/AV1 rows so a video that only offers them never yields an
+            # empty video list (which forced the UI "size unknown" fallback).
             if codec != "avc1":
                 excluded.add(codec)
-                continue
             w = f.get("width") or 0
             if min(h, w or h) > cap:
                 continue
@@ -275,7 +277,8 @@ def _build_qualities(info, quality="best"):
             total, kind = _combine(v_bytes, v_kind, a_bytes, a_kind)
             if kind == "unknown":
                 unknown_rows += 1
-            rank = (f.get("fps") or 0, v_bytes)
+            avc_rank = 1 if codec == "avc1" else 0
+            rank = (avc_rank, f.get("fps") or 0, v_bytes)
             cur  = best_by_height.get(h)
             if cur is None or rank > cur[0]:
                 best_by_height[h] = (rank, {
