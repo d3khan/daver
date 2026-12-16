@@ -88,11 +88,11 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::resolve_input, commands::resolve_bulk_input, commands::search_youtube,
-            commands::probe_size, commands::resolve_target, commands::download_track, commands::pick_folder,
+            commands::probe_size, commands::probe_sizes, commands::resolve_target, commands::download_track, commands::pick_folder,
             commands::get_settings, commands::save_settings, commands::delete_orphaned_files,
             commands::get_preview, commands::get_history,
             commands::log_trace, commands::log_debug, commands::log_info, commands::log_warn, commands::log_error,
-            commands::get_log_path,
+            commands::log_batch, commands::get_log_path,
             batch::resume_batch,
         ])
         .run(tauri::generate_context!())

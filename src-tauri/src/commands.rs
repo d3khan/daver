@@ -107,6 +107,17 @@ pub async fn probe_size(app: AppHandle, url: String, quality: Option<String>, fa
     };
     crate::sidecar::call(&app, "daver-searcher", &args).await
 }
+
+/// Batch size probe: one sidecar process for every URL instead of 2N process
+/// launches. Returns {"results": {url: {"qualities": [...]}}, ...}.
+#[tauri::command(rename_all = "camelCase")]
+pub async fn probe_sizes(app: AppHandle, urls: Vec<String>, quality: Option<String>, fast: Option<bool>) -> Result<serde_json::Value, String> {
+    let q = quality.unwrap_or_else(|| "best".to_string());
+    let urls_json = serde_json::to_string(&urls).map_err(|e| format!("Serialize probe urls: {e}"))?;
+    let fast_arg = if fast.unwrap_or(false) { "fast" } else { "" };
+    let args = vec!["--formats-batch", urls_json.as_str(), q.as_str(), fast_arg];
+    crate::sidecar::call_with_timeout(&app, "daver-searcher", &args, Duration::from_secs(600)).await
+}
 #[tauri::command(rename_all = "camelCase")]
 pub async fn pick_folder(app: AppHandle) -> Result<Option<String>, String> {
     let folder = app.dialog().file().set_title("Choose output folder").blocking_pick_folder();
@@ -288,6 +299,26 @@ pub async fn log_warn(module: String, msg: String) { log::log_warn(&module, &msg
 
 #[tauri::command(rename_all = "camelCase")]
 pub async fn log_error(module: String, msg: String) { log::log_error(&module, &msg); }
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct LogBatchEntry {
+    pub message: String,
+    #[serde(default, rename = "type")] pub level: String,
+}
+
+/// Batched file logging: the frontend queues messages and flushes every 250 ms
+/// so a chatty UI does not cost one IPC call per line.
+#[tauri::command]
+pub async fn log_batch(entries: Vec<LogBatchEntry>) {
+    for e in &entries {
+        match e.level.as_str() {
+            "error" => log::log_error("app", &e.message),
+            "warn" => log::log_warn("app", &e.message),
+            _ => log::log_info("app", &e.message),
+        }
+    }
+}
 
 #[tauri::command(rename_all = "camelCase")]
 pub async fn get_log_path() -> Result<Option<String>, String> {

@@ -17,6 +17,8 @@
     // Per-track progress for batch downloads
     trackProgress: {}, // trackId -> { percent, status, title }
     trackOrder: [], // ordered list of track IDs for display
+    // get_preview results keyed by "trackId|mediaMode"
+    previewCache: {},
   };
 
   let syncDeleteCountdown = null;
@@ -44,13 +46,21 @@
     return est ? "≈ " + mb : mb;
   }
 
+  // File logging only (the on-screen log panel was replaced by the per-track
+  // progress block). Messages are queued and flushed every 250 ms so a chatty
+  // job does not cost one IPC call per line.
+  const logQueue = [];
+  let logTimer = null;
+
   function addLog(message, type = "info") {
-    // File logging via Tauri only — the on-screen log panel was replaced by
-    // the per-track progress block; nothing here touches the DOM.
-    if (window.__TAURI__ && window.__TAURI__.invoke) {
-      const level = type === "error" ? "error" : type === "warn" ? "warn" : "info";
-      window.__TAURI__.invoke("log_" + level, { module: "app", msg: message }).catch(() => {});
-    }
+    logQueue.push({ message, type });
+    if (logTimer) return;
+    logTimer = setTimeout(() => {
+      logTimer = null;
+      const batch = logQueue.splice(0);
+      if (!batch.length || !state.isTauri) return;
+      invoke("log_batch", { entries: batch }).catch(() => {});
+    }, 250);
   }
 
   function showToast(message) {
@@ -176,10 +186,54 @@
     state.trackOrder = [];
   }
 
+  // Progress events can fire many times per second. Coalesce DOM updates into
+  // one animation frame instead of touching the DOM per event.
+  let pendingProgress = null;
+  let progressFrame = null;
+
+  function scheduleProgressUpdate(payload) {
+    pendingProgress = payload;
+    if (progressFrame) return;
+    progressFrame = requestAnimationFrame(() => {
+      progressFrame = null;
+      const p = pendingProgress || {};
+      updateProgressUI(p.percent || 0, p.status || "Working…");
+      if (p.trackId && state.trackProgress[p.trackId]) {
+        const s = (p.status || "").toLowerCase();
+        let trackPercent = p.percent || 0;
+        if (s.includes("start")) trackPercent = 0;
+        else if (s.includes("skip") || s.includes("finish") || s.includes("done") ||
+                 s.includes("moving") || s.includes("converting") || s.includes("convert")) trackPercent = 100;
+        else if (s.includes("retry")) trackPercent = 50;
+        updateTrackProgress(p.trackId, trackPercent, p.status || "Working…");
+      }
+    });
+  }
+
+  let pendingBytes = null;
+  let bytesFrame = null;
+
+  function scheduleBytesUpdate(payload) {
+    pendingBytes = payload;
+    if (bytesFrame) return;
+    bytesFrame = requestAnimationFrame(() => {
+      bytesFrame = null;
+      const p = pendingBytes || {};
+      const mb = (n) => ((Number(n) || 0) / 1048576).toFixed(1);
+      const el = $("progress-title");
+      if (el) el.textContent = `${p.title || "Downloading"} — ${mb(p.downloaded)} / ${mb(p.total)} MB (${(p.percent || 0).toFixed(2)}%)`;
+      if (p.trackId && state.trackProgress[p.trackId]) {
+        updateTrackProgress(p.trackId, p.percent || 0, "Downloading…");
+      } else if (p.title) {
+        const track = state.selectedTracks.find(t => t.title === p.title);
+        if (track) updateTrackProgress(track.id, p.percent || 0, "Downloading…");
+      }
+    });
+  }
+
   if (window.__TAURI__ && window.__TAURI__.event) {
     window.__TAURI__.event.listen("download-progress", (event) => {
       const { percent, status, trackId } = event.payload || {};
-      updateProgressUI(percent || 0, status || "Working…");
       const bar = $("progress-bar");
       if (bar) bar.classList.remove("is-empty");
       if (status) {
@@ -189,31 +243,13 @@
         else if (s.includes("skip") || s.includes("tag")) addLog(status, "info");
         else if (s.includes("finish") || s.includes("done")) addLog(status, "success");
       }
-      // Per-track progress keyed by the trackId the backend now sends.
-      if (trackId && state.trackProgress[trackId]) {
-        const s = (status || "").toLowerCase();
-        let trackPercent = percent || 0;
-        if (s.includes("start")) trackPercent = 0;
-        else if (s.includes("skip")) trackPercent = 100;
-        else if (s.includes("finish") || s.includes("done")) trackPercent = 100;
-        else if (s.includes("moving") || s.includes("converting") || s.includes("convert")) trackPercent = 100;
-        else if (s.includes("retry")) trackPercent = 50;
-        updateTrackProgress(trackId, trackPercent, status || "Working…");
-      }
+      // Per-track progress keyed by the trackId the backend sends; DOM writes
+      // are coalesced through the rAF scheduler.
+      scheduleProgressUpdate({ percent: percent || 0, status: status || "Working…", trackId });
     });
 
     window.__TAURI__.event.listen("download-bytes", (event) => {
-      const p = event.payload || {};
-      const mb = (n) => ((Number(n) || 0) / 1048576).toFixed(1);
-      const el = $("progress-title");
-      if (el) el.textContent = `${p.title || "Downloading"} — ${mb(p.downloaded)} / ${mb(p.total)} MB (${(p.percent || 0).toFixed(2)}%)`;
-      // Per-track progress: prefer the trackId, fall back to title matching.
-      if (p.trackId && state.trackProgress[p.trackId]) {
-        updateTrackProgress(p.trackId, p.percent || 0, "Downloading…");
-      } else if (p.title) {
-        const track = state.selectedTracks.find(t => t.title === p.title);
-        if (track) updateTrackProgress(track.id, p.percent || 0, "Downloading…");
-      }
+      scheduleBytesUpdate(event.payload || {});
     });
 
     window.__TAURI__.event.listen("download-error", (event) => addLog(event.payload?.error || "Unknown error", "error"));
@@ -505,27 +541,70 @@
       const cached = state.sizeCache[t.id];
       return !(Array.isArray(cached) && cached.length > 0);
     });
-    let done = 0;
     const total = all.length; // show progress against ALL tracks, not just uncached
-    const worker = async () => {
+    let done = total - list.length; // already-cached tracks count as done
+    if (total > 0) setTotalText("Pricing " + done + " / " + total + "…");
+    if (!list.length) { updateTotal(); return; }
+
+    // Phase 1: resolve non-YouTube targets with bounded concurrency,
+    // updating the pricing counter as each track resolves.
+    const urlOf = new Map(); // trackId -> YouTube probe URL
+    let qi = 0;
+    const resolveWorker = async () => {
       while (true) {
-        const t = list.shift();
-        if (!t) return;
-        await probeOne(t);
+        const i = qi++;
+        if (i >= list.length) return;
+        const t = list[i];
+        try {
+          if (YT_RE.test(t.id)) {
+            urlOf.set(t.id, t.id);
+          } else {
+            const tr = await invoke("resolve_target", {
+              query: t.id, song: t.title || "", artist: t.artist || "",
+              mediaMode: state.mediaMode, durationS: (t.durationMs || 0) / 1000
+            });
+            if (tr && tr.target && YT_RE.test(tr.target)) urlOf.set(t.id, tr.target);
+          }
+        } catch (e) { /* unresolved: size stays unknown, retryable later */ }
         done++;
-        if (total > 0) {
-          setTotalText("Pricing " + done + " / " + total + "…");
-          updateTotal();
-        }
+        if (total > 0) setTotalText("Pricing " + done + " / " + total + "…");
       }
     };
-    // Count already-cached tracks as done immediately so the counter starts high
-    done = total - list.length;
-    if (total > 0) setTotalText("Pricing " + done + " / " + total + "…");
-    const workers = [];
-    const n = Math.min(PROBE_CONCURRENCY, list.length);
-    for (let i = 0; i < n; i++) workers.push(worker());
-    await Promise.all(workers);
+    const nResolve = Math.min(PROBE_CONCURRENCY, list.length);
+    await Promise.all(Array.from({ length: nResolve }, () => resolveWorker()));
+
+    // Phase 2: one batched probe process for every resolved target —
+    // the total size is recalculated once afterwards, not per track.
+    const ids = Array.from(urlOf.keys());
+    if (ids.length) {
+      const urls = ids.map(id => urlOf.get(id));
+      try {
+        const res = await invoke("probe_sizes", { urls, quality: "best", fast: true });
+        const map = (res && res.results) || {};
+        ids.forEach(id => {
+          const entry = map[urlOf.get(id)];
+          const qs = entry && Array.isArray(entry.qualities) ? entry.qualities : [];
+          if (qs.length) state.sizeCache[id] = qs;
+          else delete state.sizeCache[id];
+        });
+      } catch (e) {
+        addLog("Batch size probe failed — retrying tracks individually: " + e, "warn");
+        const todo = all.filter(t => {
+          if (!urlOf.has(t.id)) return false;
+          const cached = state.sizeCache[t.id];
+          return !(Array.isArray(cached) && cached.length > 0);
+        });
+        let fi = 0;
+        const probeWorker = async () => {
+          while (true) {
+            const i = fi++;
+            if (i >= todo.length) return;
+            await probeOne(todo[i]);
+          }
+        };
+        await Promise.all(Array.from({ length: PROBE_CONCURRENCY }, () => probeWorker()));
+      }
+    }
     updateTotal();
     saveSizeCache();
   }
@@ -624,9 +703,10 @@
     grid.className = "results-grid";
     const isPlaylistSet = results.some(r => Boolean(r.folderName));
     const showPreview = opts.preview && state.view === "single";
-    results.forEach(track => {
+    results.forEach((track, idx) => {
       const card = document.createElement("div");
       card.className = "result-card";
+      card.dataset.index = String(idx);
       const img = document.createElement("img");
       img.className = "result-cover";
       img.src = track.coverUrl || PLACEHOLDER;
@@ -648,15 +728,28 @@
         const btn = document.createElement("button");
         btn.className = "result-preview-btn";
         btn.type = "button";
+        btn.dataset.index = String(idx);
         btn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m10 8 6 4-6 4z"/></svg>';
-        btn.addEventListener("click", (e) => { e.stopPropagation(); openPreview(track); });
         card.appendChild(btn);
       }
-      card.addEventListener("click", () => {
-        if (opts.bulk || isPlaylistSet) selectTracks(results, card, container);
-        else selectTracks([track], card, container);
-      });
       grid.appendChild(card);
+    });
+    // Event delegation: two listeners for the whole list instead of one per
+    // card and per preview button — matters for large result lists.
+    grid.addEventListener("click", (e) => {
+      const btn = e.target.closest(".result-preview-btn");
+      if (btn) {
+        e.stopPropagation();
+        const t = results[Number(btn.dataset.index)];
+        if (t) openPreview(t);
+        return;
+      }
+      const card = e.target.closest(".result-card");
+      if (!card || !grid.contains(card)) return;
+      const t = results[Number(card.dataset.index)];
+      if (!t) return;
+      if (opts.bulk || isPlaylistSet) selectTracks(results, card, container);
+      else selectTracks([t], card, container);
     });
     container.appendChild(grid);
     container.hidden = false;
@@ -919,10 +1012,17 @@
     status.textContent = "Finding preview stream…";
     state.preview = { track, data: null, mode: state.mediaMode, el: null };
     try {
-      const r = await invoke("get_preview", {
-        query: track.id, song: track.title || "", artist: track.artist || "",
-        mediaMode: state.mediaMode, durationS: (track.durationMs || 0) / 1000
-      });
+      // Cache per track + media mode: reopening the same preview reuses the
+      // already-downloaded temp file instead of fetching it again.
+      const cacheKey = track.id + "|" + state.mediaMode;
+      let r = state.previewCache[cacheKey];
+      if (!r) {
+        r = await invoke("get_preview", {
+          query: track.id, song: track.title || "", artist: track.artist || "",
+          mediaMode: state.mediaMode, durationS: (track.durationMs || 0) / 1000
+        });
+        state.previewCache[cacheKey] = r;
+      }
       if (!state.preview.track || state.preview.track.id !== track.id) return;
       state.preview.data = r;
       stage.classList.remove("is-loading");

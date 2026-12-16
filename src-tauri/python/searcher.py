@@ -198,104 +198,161 @@ def _combine(v_bytes, v_kind, a_bytes, a_kind):
     return v_bytes + a_bytes, kind
 
 
-def cmd_formats(url, quality="best", fast=False):
-    try:
-        info = None
-        if fast:
-            # Fast extraction is fragile (PO-token / restriction dependent):
-            # fall back to the full extraction whenever it yields nothing.
-            try:
-                info = youtube.fast_formats(url)
-            except Exception:
-                info = None
-            if not info or not (info.get("formats") or []):
-                info = youtube.formats(url)
-        else:
+def _extract_info(url, fast=False):
+    """Extract video info, falling back from the fast path to full extraction.
+
+    Fast extraction is fragile (PO-token / restriction dependent): if it
+    errors or yields no formats, retry with the full extraction. Only fail
+    when both paths produce nothing usable.
+    """
+    if fast:
+        try:
+            info = youtube.fast_formats(url)
+        except Exception:
+            info = None
+        if not info or not (info.get("formats") or []):
             info = youtube.formats(url)
-        dur  = info.get("duration") or 0
-        fmts = info.get("formats") or []
-        cap  = formats.height_cap(quality)
+        return info
+    return youtube.formats(url)
 
-        audios = [f for f in fmts
-                  if f.get("vcodec") in (None, "none")
-                  and (f.get("acodec") or "none") != "none"]
-        m4a  = [f for f in audios if f.get("ext") == "m4a"]
-        pool = m4a or audios
-        best_audio = max(pool, key=lambda x: x.get("abr") or x.get("tbr") or 0) if pool else None
-        a_bytes, a_kind = _size_of(best_audio, dur)
 
-        best_by_height = {}
-        audio_rows, seen_audio = [], set()
-        codecs_seen, excluded = set(), set()
-        unknown_rows = 0
+def _build_qualities(info, quality="best"):
+    """Shared format-row builder for single and batch probes."""
+    dur  = info.get("duration") or 0
+    fmts = info.get("formats") or []
+    cap  = formats.height_cap(quality)
 
-        for f in fmts:
-            h   = f.get("height")
-            vc  = f.get("vcodec")
-            ac  = f.get("acodec")
-            ext = f.get("ext")
+    audios = [f for f in fmts
+              if f.get("vcodec") in (None, "none")
+              and (f.get("acodec") or "none") != "none"]
+    m4a  = [f for f in audios if f.get("ext") == "m4a"]
+    pool = m4a or audios
+    best_audio = max(pool, key=lambda x: x.get("abr") or x.get("tbr") or 0) if pool else None
+    a_bytes, a_kind = _size_of(best_audio, dur)
 
-            if vc not in (None, "none") and h:
-                codec = _norm_vcodec(vc)
-                codecs_seen.add(codec)
-                if codec != "avc1":
-                    excluded.add(codec)
-                    continue
-                w = f.get("width") or 0
-                if min(h, w or h) > cap:
-                    continue
-                v_bytes, v_kind = _size_of(f, dur)
-                total, kind = _combine(v_bytes, v_kind, a_bytes, a_kind)
-                if kind == "unknown":
-                    unknown_rows += 1
-                rank = (f.get("fps") or 0, v_bytes)
-                cur  = best_by_height.get(h)
-                if cur is None or rank > cur[0]:
-                    best_by_height[h] = (rank, {
-                        "type": "video", "height": h, "fps": f.get("fps"),
-                        "vcodec": codec, "ext": ext,
-                        "size_bytes": total, "size_kind": kind,
-                    })
+    best_by_height = {}
+    audio_rows, seen_audio = [], set()
+    codecs_seen, excluded = set(), set()
+    unknown_rows = 0
 
-            elif ac not in (None, "none") and vc in (None, "none") and ext in ("m4a", "mp4", "webm", "ogg", "opus"):
-                codec = _norm_acodec(ac)
-                abr   = int(f.get("abr") or f.get("tbr") or 0)
-                key   = (abr, codec)
-                if key in seen_audio:
-                    continue
-                seen_audio.add(key)
-                b, k = _size_of(f, dur)
-                audio_rows.append({
-                    "type": "audio", "height": 0, "abr": abr,
-                    "acodec": codec, "ext": ext,
-                    "size_bytes": b, "size_kind": k,
+    for f in fmts:
+        h   = f.get("height")
+        vc  = f.get("vcodec")
+        ac  = f.get("acodec")
+        ext = f.get("ext")
+
+        if vc not in (None, "none") and h:
+            codec = _norm_vcodec(vc)
+            codecs_seen.add(codec)
+            if codec != "avc1":
+                excluded.add(codec)
+                continue
+            w = f.get("width") or 0
+            if min(h, w or h) > cap:
+                continue
+            v_bytes, v_kind = _size_of(f, dur)
+            total, kind = _combine(v_bytes, v_kind, a_bytes, a_kind)
+            if kind == "unknown":
+                unknown_rows += 1
+            rank = (f.get("fps") or 0, v_bytes)
+            cur  = best_by_height.get(h)
+            if cur is None or rank > cur[0]:
+                best_by_height[h] = (rank, {
+                    "type": "video", "height": h, "fps": f.get("fps"),
+                    "vcodec": codec, "ext": ext,
+                    "size_bytes": total, "size_kind": kind,
                 })
 
-        video_rows = [v[1] for v in best_by_height.values()]
-        video_rows.sort(key=lambda r: r["height"], reverse=True)
-        audio_rows.sort(key=lambda r: r["abr"], reverse=True)
-
-        # Never hand the UI an empty audio list when video tiers exist —
-        # emit one audio row with unknown size so the dropdown stays usable.
-        if not audio_rows and video_rows:
+        elif ac not in (None, "none") and vc in (None, "none") and ext in ("m4a", "mp4", "webm", "ogg", "opus"):
+            codec = _norm_acodec(ac)
+            abr   = int(f.get("abr") or f.get("tbr") or 0)
+            key   = (abr, codec)
+            if key in seen_audio:
+                continue
+            seen_audio.add(key)
+            b, k = _size_of(f, dur)
             audio_rows.append({
-                "type": "audio", "height": 0, "abr": 0,
-                "acodec": "unknown", "ext": "",
-                "size_bytes": 0, "size_kind": "unknown",
+                "type": "audio", "height": 0, "abr": abr,
+                "acodec": codec, "ext": ext,
+                "size_bytes": b, "size_kind": k,
             })
 
-        if unknown_rows:
-            warn("%d video tier(s) have no size data — marked unknown, not guessed" % unknown_rows)
+    video_rows = [v[1] for v in best_by_height.values()]
+    video_rows.sort(key=lambda r: r["height"], reverse=True)
+    audio_rows.sort(key=lambda r: r["abr"], reverse=True)
 
-        best_v = video_rows[0] if video_rows else None
-        success(title=info.get("title"), duration_s=dur,
-                estimated_bytes=(best_v["size_bytes"] if best_v else a_bytes),
-                codecs_seen=sorted(codecs_seen),
-                excluded_codecs=sorted(excluded),
-                unknown_size_rows=unknown_rows,
-                qualities=audio_rows + video_rows)
+    # Never hand the UI an empty audio list when video tiers exist —
+    # emit one audio row with unknown size so the dropdown stays usable.
+    if not audio_rows and video_rows:
+        audio_rows.append({
+            "type": "audio", "height": 0, "abr": 0,
+            "acodec": "unknown", "ext": "",
+            "size_bytes": 0, "size_kind": "unknown",
+        })
+
+    if unknown_rows:
+        warn("%d video tier(s) have no size data — marked unknown, not guessed" % unknown_rows)
+
+    best_v = video_rows[0] if video_rows else None
+    return {
+        "title": info.get("title"),
+        "duration_s": dur,
+        "estimated_bytes": (best_v["size_bytes"] if best_v else a_bytes),
+        "codecs_seen": sorted(codecs_seen),
+        "excluded_codecs": sorted(excluded),
+        "unknown_size_rows": unknown_rows,
+        "qualities": audio_rows + video_rows,
+    }
+
+
+def cmd_formats(url, quality="best", fast=False):
+    try:
+        info = _extract_info(url, fast)
+        success(**_build_qualities(info, quality))
     except Exception as e:
         fail(e)
+
+
+def cmd_formats_batch(urls_json, quality="best", fast=False, budget_s=240):
+    """Probe many URLs in a single sidecar process.
+
+    Returns {"results": {url: {"qualities": [...]}}} — failed or unfinished
+    URLs get an empty qualities list plus an "error" note so the UI can
+    retry them later instead of caching a permanent failure.
+    """
+    import json as _json
+    import time
+    import concurrent.futures
+    try:
+        urls = [u for u in _json.loads(urls_json) if u]
+    except Exception:
+        urls = []
+    results = {}
+    if not urls:
+        success(results={})
+        return
+
+    deadline = time.monotonic() + budget_s
+
+    def _probe(url):
+        if time.monotonic() >= deadline:
+            raise RuntimeError("batch time budget exceeded")
+        info = _extract_info(url, fast)
+        return _build_qualities(info, quality)["qualities"]
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        futs = {ex.submit(_probe, u): u for u in urls}
+        done, not_done = concurrent.futures.wait(
+            futs, timeout=max(1.0, deadline - time.monotonic()))
+        for f in done:
+            u = futs[f]
+            try:
+                results[u] = {"qualities": f.result()}
+            except Exception as e:
+                results[u] = {"qualities": [], "error": str(e)}
+        for f in not_done:
+            results[futs[f]] = {"qualities": [], "error": "batch time budget exceeded"}
+    success(results=results)
 
 
 def _formats_bounded(url, quality="best", seconds=25, fast=False):
@@ -342,6 +399,10 @@ def main():
         _formats_bounded(a[1] if len(a) > 1 else "", a[2] if len(a) > 2 else "best")
     elif a[0] == "--formats-fast":
         _formats_bounded(a[1] if len(a) > 1 else "", a[2] if len(a) > 2 else "best", fast=True)
+    elif a[0] == "--formats-batch":
+        cmd_formats_batch(a[1] if len(a) > 1 else "[]",
+                          a[2] if len(a) > 2 else "best",
+                          len(a) > 3 and a[3] == "fast")
     elif a[0] == "--target":
         try:
             ds = float(a[5]) if len(a) > 5 and a[5] else None
