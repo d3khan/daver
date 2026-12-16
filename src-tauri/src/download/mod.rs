@@ -46,6 +46,7 @@ pub async fn download_batch(app: &AppHandle, tracks: Vec<TrackMeta>, output_dir:
                     let ap = audio_base.with_extension("mp3");
                     if ap.exists() && !overwrite_mode { converted = true; break 'outer; }
                     let _ = app.emit("download-progress", json!({"percent": (i as f64 / total as f64) * 100.0,
+                        "trackId": meta.id, "title": meta.title,
                         "status": format!("Converting existing video to MP3: {}", meta.title)}));
                     match convert::video_to_audio(&vp, &ap, &ffmpeg_path, meta.cover_url.as_deref(),
                         &meta.title, &meta.artists.join(", ")).await {
@@ -54,6 +55,7 @@ pub async fn download_batch(app: &AppHandle, tracks: Vec<TrackMeta>, output_dir:
                             st.record_download(&key, &ap, i);
                             state::save(&state_path, st);
                             let _ = app.emit("download-progress", json!({"percent": ((i as f64 + 1.0) / total as f64) * 100.0,
+                                "trackId": meta.id, "title": meta.title,
                                 "status": format!("Converted (bandwidth saved): {}", meta.title)}));
                             converted = true; break 'outer;
                         }
@@ -67,13 +69,13 @@ pub async fn download_batch(app: &AppHandle, tracks: Vec<TrackMeta>, output_dir:
         if !overwrite_mode {
             let key = state::sync_key(meta, media_mode);
             if st.has(&key) {
-                let _ = app.emit("download-progress", json!({"percent": ((i as f64 + 1.0) / total as f64) * 100.0, "status": format!("Skipped: {}", meta.title)}));
+                let _ = app.emit("download-progress", json!({"percent": ((i as f64 + 1.0) / total as f64) * 100.0, "trackId": meta.id, "title": meta.title, "status": format!("Skipped: {}", meta.title)}));
                 continue;
             }
             if let Some(ex) = exts.iter().map(|e| out_base.with_extension(e)).find(|p| p.exists()) {
                 st.record_download(&key, &ex, i);
                 state::save(&state_path, st);
-                let _ = app.emit("download-progress", json!({"percent": ((i as f64 + 1.0) / total as f64) * 100.0, "status": format!("Skipped (exists): {}", meta.title)}));
+                let _ = app.emit("download-progress", json!({"percent": ((i as f64 + 1.0) / total as f64) * 100.0, "trackId": meta.id, "title": meta.title, "status": format!("Skipped (exists): {}", meta.title)}));
                 continue;
             }
         } else {
@@ -88,10 +90,12 @@ pub async fn download_batch(app: &AppHandle, tracks: Vec<TrackMeta>, output_dir:
         while attempts < MAX_ATTEMPTS && !success {
             if attempts > 0 {
                 let _ = app.emit("download-progress", json!({"percent": (i as f64 / total as f64) * 100.0,
+                    "trackId": meta.id, "title": meta.title,
                     "status": format!("Retrying {} (Attempt {}/{})...", meta.title, attempts + 1, MAX_ATTEMPTS)}));
                 sleep(Duration::from_secs(3)).await;
             } else {
                 let _ = app.emit("download-progress", json!({"percent": (i as f64 / total as f64) * 100.0,
+                    "trackId": meta.id, "title": meta.title,
                     "status": format!("Starting {}...", meta.title)}));
             }
             let args = vec![query.clone(), out_base.to_string_lossy().to_string(), ffmpeg_str.clone(),
@@ -99,15 +103,15 @@ pub async fn download_batch(app: &AppHandle, tracks: Vec<TrackMeta>, output_dir:
                 meta.duration_ms.to_string(), quality.to_string(),
                 meta.playlist_cover_url.clone().unwrap_or_default(),
                 meta.cover_url.clone().unwrap_or_default()];
-            let app_evt = app.clone(); let title = meta.title.clone();
+            let app_evt = app.clone(); let title = meta.title.clone(); let track_id = meta.id.clone();
             let base_pct = (i as f64 / total as f64) * 100.0;
             let outcome = sidecar::run_download(app, args, move |v| {
                 match v.get("event").and_then(|e| e.as_str()) {
                     Some("progress") => { let _ = app_evt.emit("download-bytes", json!({
-                        "title": title, "percent": v["percent"], "downloaded": v["downloaded"],
+                        "trackId": track_id, "title": title, "percent": v["percent"], "downloaded": v["downloaded"],
                         "total": v["total"], "speed": v["speed"], "eta": v["eta"]})); }
                     Some("stage") => { let _ = app_evt.emit("download-progress", json!({
-                        "percent": base_pct, "status": v["message"]})); }
+                        "percent": base_pct, "trackId": track_id, "title": title, "status": v["message"]})); }
                     _ => {}
                 }
             }).await;
@@ -146,7 +150,7 @@ pub async fn download_batch(app: &AppHandle, tracks: Vec<TrackMeta>, output_dir:
             let key = state::sync_key(meta, media_mode);
             if let Some(ref p) = final_path { st.record_download(&key, p, i); }
             state::save(&state_path, st);
-            let _ = app.emit("download-progress", json!({"percent": ((i as f64 + 1.0) / total as f64) * 100.0, "status": format!("Finished {}", meta.title)}));
+            let _ = app.emit("download-progress", json!({"percent": ((i as f64 + 1.0) / total as f64) * 100.0, "trackId": meta.id, "title": meta.title, "status": format!("Finished {}", meta.title)}));
         } else if !error_emitted {
             let _ = app.emit("download-error", json!({"error": format!("Failed to download {} after {} attempts", meta.title, attempts)}));
         }

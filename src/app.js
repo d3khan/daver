@@ -45,23 +45,12 @@
   }
 
   function addLog(message, type = "info") {
-    // Also write to file via Tauri (happens regardless of UI panel)
+    // File logging via Tauri only — the on-screen log panel was replaced by
+    // the per-track progress block; nothing here touches the DOM.
     if (window.__TAURI__ && window.__TAURI__.invoke) {
       const level = type === "error" ? "error" : type === "warn" ? "warn" : "info";
       window.__TAURI__.invoke("log_" + level, { module: "app", msg: message }).catch(() => {});
     }
-    const list = $("log-lines");
-    const empty = $("log-empty");
-    if (empty) empty.hidden = true;
-    if (!list) return;
-    const time = new Date().toLocaleTimeString([], { hour12: false });
-    const line = document.createElement("div");
-    line.className = `log-line log-${type}`;
-    const icons = { error: "×", success: "✓", warn: "!", info: "i" };
-    line.textContent = `${time} ${icons[type] || "i"} ${message}`;
-    list.appendChild(line);
-    const body = $("log-body");
-    if (body) body.scrollTop = body.scrollHeight;
   }
 
   function showToast(message) {
@@ -189,7 +178,7 @@
 
   if (window.__TAURI__ && window.__TAURI__.event) {
     window.__TAURI__.event.listen("download-progress", (event) => {
-      const { percent, status } = event.payload || {};
+      const { percent, status, trackId } = event.payload || {};
       updateProgressUI(percent || 0, status || "Working…");
       const bar = $("progress-bar");
       if (bar) bar.classList.remove("is-empty");
@@ -199,24 +188,17 @@
         else if (s.includes("retry")) addLog(status, "warn");
         else if (s.includes("skip") || s.includes("tag")) addLog(status, "info");
         else if (s.includes("finish") || s.includes("done")) addLog(status, "success");
-        // Update per-track progress from status
-        const tracks = state.selectedTracks || [];
-        const total = tracks.length;
-        if (total > 0) {
-          // Overall percent maps to track index: (i / total) * 100
-          const i = Math.min(Math.floor((percent || 0) / 100 * total), total - 1);
-          const track = tracks[i];
-          if (track) {
-            let trackPercent = 0;
-            let trackStatus = status;
-            if (s.includes("start")) trackPercent = 0;
-            else if (s.includes("skip")) trackPercent = 100;
-            else if (s.includes("finish") || s.includes("done")) trackPercent = 100;
-            else if (s.includes("moving") || s.includes("converting")) trackPercent = 100;
-            else if (s.includes("retry")) trackPercent = 50;
-            updateTrackProgress(track.id, trackPercent, trackStatus);
-          }
-        }
+      }
+      // Per-track progress keyed by the trackId the backend now sends.
+      if (trackId && state.trackProgress[trackId]) {
+        const s = (status || "").toLowerCase();
+        let trackPercent = percent || 0;
+        if (s.includes("start")) trackPercent = 0;
+        else if (s.includes("skip")) trackPercent = 100;
+        else if (s.includes("finish") || s.includes("done")) trackPercent = 100;
+        else if (s.includes("moving") || s.includes("converting") || s.includes("convert")) trackPercent = 100;
+        else if (s.includes("retry")) trackPercent = 50;
+        updateTrackProgress(trackId, trackPercent, status || "Working…");
       }
     });
 
@@ -225,8 +207,10 @@
       const mb = (n) => ((Number(n) || 0) / 1048576).toFixed(1);
       const el = $("progress-title");
       if (el) el.textContent = `${p.title || "Downloading"} — ${mb(p.downloaded)} / ${mb(p.total)} MB (${(p.percent || 0).toFixed(2)}%)`;
-      // Update per-track progress for the currently downloading track
-      if (p.title) {
+      // Per-track progress: prefer the trackId, fall back to title matching.
+      if (p.trackId && state.trackProgress[p.trackId]) {
+        updateTrackProgress(p.trackId, p.percent || 0, "Downloading…");
+      } else if (p.title) {
         const track = state.selectedTracks.find(t => t.title === p.title);
         if (track) updateTrackProgress(track.id, p.percent || 0, "Downloading…");
       }
@@ -1052,15 +1036,6 @@
   }
 
   function wireUtilityControls() {
-    const logClear = $("log-clear-btn");
-    if (logClear) {
-      logClear.addEventListener("click", () => {
-        const list = $("log-lines");
-        if (list) list.innerHTML = "";
-        const empty = $("log-empty");
-        if (empty) empty.hidden = false;
-      });
-    }
     const cancelBtn = $("cancel-btn");
     if (cancelBtn) cancelBtn.addEventListener("click", cancelJob);
     const activityToggle = $("activity-toggle");
