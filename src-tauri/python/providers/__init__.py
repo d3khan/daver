@@ -1,5 +1,5 @@
 """Provider registry. Explicit imports so PyInstaller bundles every module."""
-from .base import Provider, make_track
+from .base import Provider, make_track, build_search_query
 from . import youtube, ytmusic, spotify
 
 REGISTRY = [ytmusic.PROVIDER, youtube.PROVIDER, spotify.PROVIDER]
@@ -47,12 +47,17 @@ def resolve_input(url, mode="audio", limit=DEFAULT_LIMIT):
     return tracks
 
 def resolve_download_target(query, song, artist, media_mode, duration_s=None):
-    """Returns (target, is_direct_url). Never appends words to the query."""
+    """Returns (target, is_direct_url).
+
+    Direct URLs are returned as-is (never append artist to a URL). For text /
+    catalogue lookups the query is built with build_search_query so the artist
+    disambiguates titles, and find_video_id then scores candidates by artist.
+    """
     q = _normalise((query or "").strip())
     p = find(q)
     if p is not None and getattr(p, "role", "") == "direct":
         return q, True
-    human = ("%s %s" % (artist, song)).strip() if (artist or song) else q
+    human = build_search_query(song, artist) or q
     kind = "videos" if media_mode == "video" else "songs"
     vid = ytmusic.find_video_id(human, artist, song, duration_s, kind=kind)
     if vid:

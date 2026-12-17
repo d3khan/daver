@@ -17,8 +17,14 @@
     // Per-track progress for batch downloads
     trackProgress: {}, // trackId -> { percent, status, title }
     trackOrder: [], // ordered list of track IDs for display
+    trackLookup: null, // Map: id / "t:title" / "ta:title artist" -> trackId
     // get_preview results keyed by "trackId|mediaMode"
     previewCache: {},
+    // Tracks whose probe is terminal (no formats / restricted / not applicable).
+    // Cleared only on media-mode change or an explicit refresh.
+    probeBlocked: {}, // trackId -> reason
+    // Quality keys a bulk job actually needs; empty = no filtering.
+    bulkNeededQualities: [],
   };
 
   let syncDeleteCountdown = null;
@@ -155,12 +161,13 @@
   // Per-track progress UI functions
   function initTrackProgress(tracks) {
     state.trackProgress = {};
-    state.trackOrder = tracks.map(t => t.id);
+    state.trackOrder = (tracks || []).map(t => t.id);
+    buildTrackLookup(tracks);
     const block = $("track-progress-block");
     const list = $("track-progress-list");
     const countEl = $("track-progress-count");
     if (!block || !list) return;
-    if (tracks.length <= 1) { block.hidden = true; return; }
+    if (!tracks || tracks.length <= 1) { block.hidden = true; return; }
     block.hidden = false;
     list.innerHTML = "";
     tracks.forEach(track => {
@@ -169,7 +176,7 @@
       item.dataset.trackId = track.id;
       item.innerHTML = `
         <div class="track-progress-item-header">
-          <span class="track-progress-item-title">${track.title || track.id}</span>
+          <span class="track-progress-item-title">${escapeHtml(track.title || track.id)}</span>
           <span class="track-progress-item-percent">0.00%</span>
         </div>
         <div class="track-progress-item-bar"><div class="track-progress-item-fill"></div></div>
@@ -206,6 +213,70 @@
     if (block) block.hidden = true;
     state.trackProgress = {};
     state.trackOrder = [];
+    state.trackLookup = null;
+  }
+
+  function escapeHtml(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  }
+
+  // Map backend status strings to a per-track percent. The downloader emits
+  // postprocessor stages like "Running MoveFiles..." / "Running ExtractAudio..."
+  // which must count as finished, plus "Skipped", "Finished", "All done", etc.
+  // Returns null when the status carries no forced value (use the raw percent).
+  function forcedStatusPercent(status) {
+    const s = String(status || "").toLowerCase();
+    if (/start|wait|queued/.test(s)) return 0;
+    if (/retry/.test(s)) return 50;
+    if (
+      /finish|done|complete|skip|already/.test(s) ||
+      /movefiles|move file|moving|move_files/.test(s) ||
+      /convert|converting|extractaudio|extract audio/.test(s) ||
+      /tag|tagging|metatag|metadata/.test(s) ||
+      /all done/.test(s)
+    ) {
+      return 100;
+    }
+    return null;
+  }
+
+  function normTrackKey(s) {
+    return String(s || "")
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}]+/gu, " ")
+      .trim();
+  }
+
+  function buildTrackLookup(tracks) {
+    const map = new Map();
+    (tracks || []).forEach(t => {
+      if (!t || !t.id) return;
+      map.set(t.id, t.id);
+      if (t.title) map.set("t:" + normTrackKey(t.title), t.id);
+      map.set("ta:" + normTrackKey(`${t.title || ""} ${t.artist || ""}`), t.id);
+    });
+    state.trackLookup = map;
+  }
+
+  // Resolve which tracked track a progress payload belongs to, tolerating a
+  // missing/renamed trackId, duplicate or truncated titles, and bare indices.
+  function resolveProgressTrackId(payload) {
+    if (!payload) return null;
+    if (payload.trackId && state.trackProgress[payload.trackId]) return payload.trackId;
+    if (payload.trackId && state.trackLookup && state.trackLookup.has(payload.trackId)) {
+      return state.trackLookup.get(payload.trackId);
+    }
+    if (payload.title && state.trackLookup) {
+      const key = normTrackKey(payload.title);
+      const byTitle = state.trackLookup.get("t:" + key);
+      if (byTitle) return byTitle;
+      const byTitleArtist = state.trackLookup.get("ta:" + key);
+      if (byTitleArtist) return byTitleArtist;
+    }
+    if (Number.isInteger(payload.index)) return state.trackOrder[payload.index] || null;
+    return null;
   }
 
   // Progress events can fire many times per second. Coalesce DOM updates into
@@ -220,15 +291,19 @@
       progressFrame = null;
       const p = pendingProgress || {};
       updateProgressUI(p.percent || 0, p.status || "Working…");
-      if (p.trackId && state.trackProgress[p.trackId]) {
-        const s = (p.status || "").toLowerCase();
-        let trackPercent = p.percent || 0;
-        if (s.includes("start")) trackPercent = 0;
-        else if (s.includes("skip") || s.includes("finish") || s.includes("done") ||
-                 s.includes("moving") || s.includes("converting") || s.includes("convert")) trackPercent = 100;
-        else if (s.includes("retry")) trackPercent = 50;
-        updateTrackProgress(p.trackId, trackPercent, p.status || "Working…");
+      const id = resolveProgressTrackId(p);
+      if (!id) return;
+      const forced = forcedStatusPercent(p.status);
+      let trackPercent;
+      if (forced !== null) {
+        trackPercent = forced;
+      } else {
+        // Unknown status: never let a track regress below what it already
+        // showed — postprocessor stages ("Running MoveFiles...") carry the
+        // track's low base percent and must not undo a near-complete bar.
+        trackPercent = Math.max(state.trackProgress[id] ? state.trackProgress[id].percent : 0, p.percent || 0);
       }
+      updateTrackProgress(id, trackPercent, p.status || "Working…");
     });
   }
 
@@ -244,12 +319,8 @@
       const mb = (n) => ((Number(n) || 0) / 1048576).toFixed(1);
       const el = $("progress-title");
       if (el) el.textContent = `${p.title || "Downloading"} — ${mb(p.downloaded)} / ${mb(p.total)} MB (${(p.percent || 0).toFixed(2)}%)`;
-      if (p.trackId && state.trackProgress[p.trackId]) {
-        updateTrackProgress(p.trackId, p.percent || 0, "Downloading…");
-      } else if (p.title) {
-        const track = state.selectedTracks.find(t => t.title === p.title);
-        if (track) updateTrackProgress(track.id, p.percent || 0, "Downloading…");
-      }
+      const id = resolveProgressTrackId(p);
+      if (id) updateTrackProgress(id, p.percent || 0, "Downloading…");
     });
   }
 
@@ -276,6 +347,16 @@
 
     window.__TAURI__.event.listen("download-error", (event) => addLog(event.payload?.error || "Unknown error", "error"));
     window.__TAURI__.event.listen("download-log", (event) => addLog(event.payload?.message || "", "warn"));
+
+    // Final reconciliation: when the batch job ends, force any track that never
+    // received a completion event to 100% so the list can't strand at partial
+    // percentages even if an individual status string was missed.
+    window.__TAURI__.event.listen("job-finished", () => {
+      state.trackOrder.forEach(id => {
+        const cur = state.trackProgress[id] ? state.trackProgress[id].percent : 0;
+        if (cur < 100) updateTrackProgress(id, 100, "Finished");
+      });
+    });
 
     window.__TAURI__.event.listen("batch-paused", (event) => {
       const message = (event.payload && event.payload.message) || "YouTube is asking for verification.";
@@ -400,7 +481,15 @@
   }
 
   function setMediaMode(mode) {
-    state.mediaMode = mode === "video" ? "video" : "audio";
+    const next = mode === "video" ? "video" : "audio";
+    const changed = state.mediaMode !== next;
+    state.mediaMode = next;
+    if (changed) {
+      // Probe verdicts and the learned quality set are mode-specific; drop them
+      // so the new mode re-probes instead of reusing stale/filtered results.
+      state.probeBlocked = {};
+      state.bulkNeededQualities = [];
+    }
     document.querySelectorAll("[data-media-mode]").forEach(btn => {
       btn.classList.toggle("is-active", btn.dataset.mediaMode === state.mediaMode);
     });
@@ -562,10 +651,34 @@
     }
   }
 
+  // Learn the quality keys (heights for video, bitrates for audio) that a bulk
+  // job actually sees so later probe passes can mark tracks lacking any of them
+  // as terminal instead of re-probing. Inclusive union — a track is only
+  // blocked when it shares no quality with anything seen in this media mode.
+  function learnNeededQualities(ids) {
+    if (state.mediaMode !== "audio" && state.mediaMode !== "video") return;
+    const keys = new Set();
+    let ok = 0;
+    (ids || []).forEach(id => {
+      const qs = state.sizeCache[id];
+      if (!Array.isArray(qs) || !qs.length) return;
+      ok++;
+      qs.forEach(q => {
+        if (state.mediaMode === "video") {
+          if (q.type === "video" && q.height) keys.add(Number(q.height));
+        } else if (q.type === "audio" && q.abr) {
+          keys.add(Number(q.abr));
+        }
+      });
+    });
+    if (ok >= 2 && keys.size) state.bulkNeededQualities = Array.from(keys);
+  }
+
   async function probeAll(tracks) {
     const gen = state.probeGen;
     const all = (tracks || []).filter(t => t && t.id);
     const list = all.filter(t => {
+      if (state.probeBlocked[t.id]) return false;
       const cached = state.sizeCache[t.id];
       return !(Array.isArray(cached) && cached.length > 0);
     });
@@ -606,34 +719,52 @@
     const ids = Array.from(urlOf.keys());
     if (ids.length) {
       const urls = ids.map(id => urlOf.get(id));
+      const neededQualities = Array.isArray(state.bulkNeededQualities) ? state.bulkNeededQualities : [];
       try {
-        const res = await invoke("probe_sizes", { urls, quality: "best", fast: true });
+        const res = await invoke("probe_sizes", { urls, quality: "best", fast: true, neededQualities });
         if (gen !== state.probeGen) return;
         const map = (res && res.results) || {};
         ids.forEach(id => {
-          const entry = map[urlOf.get(id)];
-          const qs = entry && Array.isArray(entry.qualities) ? entry.qualities : [];
-          if (qs.length) state.sizeCache[id] = qs;
-          else delete state.sizeCache[id];
+          const entry = map[urlOf.get(id)] || {};
+          const qs = Array.isArray(entry.qualities) ? entry.qualities : [];
+          if (entry.terminal) {
+            // Dead end for this batch (no formats / restricted / none of the
+            // needed qualities): stop retrying until media mode changes.
+            state.probeBlocked[id] = entry.reason || "terminal";
+            delete state.sizeCache[id];
+            return;
+          }
+          if (qs.length) {
+            state.sizeCache[id] = qs;
+            delete state.probeBlocked[id];
+          } else {
+            delete state.sizeCache[id];
+          }
         });
+        learnNeededQualities(ids);
       } catch (e) {
-        addLog("Batch size probe failed — retrying tracks individually: " + e, "warn");
+        if (gen !== state.probeGen) return;
+        addLog("Batch size probe failed — retrying a few tracks individually: " + e, "warn");
+        // Small budget only: a failing batch must not cascade into probing every
+        // track one-by-one, and terminal tracks are never retried here.
         const todo = all.filter(t => {
           if (!urlOf.has(t.id)) return false;
+          if (state.probeBlocked[t.id]) return false;
           const cached = state.sizeCache[t.id];
           return !(Array.isArray(cached) && cached.length > 0);
-        });
+        }).slice(0, 3);
         let fi = 0;
         const probeWorker = async () => {
           while (true) {
             const i = fi++;
             if (i >= todo.length) return;
-            await probeOne(todo[i]);
+            await probeOne(todo[i], gen);
           }
         };
-        await Promise.all(Array.from({ length: PROBE_CONCURRENCY }, () => probeWorker()));
+        await Promise.all(Array.from({ length: Math.min(PROBE_CONCURRENCY, todo.length) }, () => probeWorker()));
       }
     }
+    if (gen !== state.probeGen) return;
     updateTotal();
     saveSizeCache();
   }

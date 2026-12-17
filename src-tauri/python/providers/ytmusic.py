@@ -3,7 +3,7 @@ plus album (browse/MPRE...) and playlist (playlist?list=...) links."""
 import os, re, sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from core.events import warn
-from .base import Provider, make_track
+from .base import Provider, make_track, score_candidate
 
 try:
     from ytmusicapi import YTMusic
@@ -68,12 +68,12 @@ def find_video_id(query, artist="", song="", duration_s=None, kind="songs"):
         return None
     want = "MUSIC_VIDEO_TYPE_OMV" if kind == "videos" else "MUSIC_VIDEO_TYPE_ATV"
     def score(r):
+        # Shared title/artist scorer first (prefers the intended artist when a
+        # title is ambiguous), then the catalogue-specific bonuses.
         s = 4 if r.get("videoType") == want else 0
+        s += score_candidate(r, song, artist)
         title = (r.get("title") or "").lower()
-        if song and song.lower() in title: s += 2
         if any(w in title for w in BAD_WORDS): s -= 3
-        names = " ".join(a.get("name", "") for a in (r.get("artists") or [])).lower()
-        if artist and artist.split(",")[0].strip().lower() in names: s += 2
         ds = r.get("duration_seconds")
         if duration_s and ds and abs(ds - duration_s) <= 3: s += 2
         return s

@@ -166,5 +166,8 @@ pub async fn download_batch(app: &AppHandle, tracks: Vec<TrackMeta>, output_dir:
         }
     }
     let _ = app.emit("download-progress", json!({ "percent": 100.0, "status": "All done!" }));
+    // Batch-complete signal so the UI can reconcile any per-track bars that did
+    // not receive a completion event on their own.
+    let _ = app.emit("job-finished", json!({ "trackCount": total }));
     Ok(())
 }

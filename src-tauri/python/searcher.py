@@ -337,12 +337,39 @@ def cmd_formats(url, quality="best", fast=False):
         fail(e)
 
 
-def cmd_formats_batch(urls_json, quality="best", fast=False, budget_s=240):
+def _row_matches_needed(row, needed):
+    """Type-aware needed-quality check. `needed` is a set of numbers that are
+    heights (video) or bitrates (audio) for the current media mode, so a video
+    row is never kept just because an audio bitrate happens to collide."""
+    if not needed:
+        return True
+    if row.get("type") == "video":
+        return row.get("height") in needed
+    return row.get("abr") in needed
+
+
+def _classify_err(err):
+    """(terminal, reason) for a probe exception. Only clearly-dead failures are
+    terminal; transient network/timeout errors stay retryable."""
+    s = str(err).lower()
+    if ("sign in" in s or "login_required" in s or "not a bot" in s
+            or "confirm you" in s or "age-restricted" in s or "age restricted" in s
+            or "po token" in s or "pot token" in s):
+        return True, "sign_in_required"
+    if ("unsupported url" in s or "not a valid url" in s or "is not a valid url" in s
+            or "no such" in s or "unknown scheme" in s or "unable to extract" in s):
+        return True, "unsupported"
+    return False, "probe_failed"
+
+
+def cmd_formats_batch(urls_json, quality="best", fast=False, budget_s=240,
+                      needed_qualities_json=None):
     """Probe many URLs in a single sidecar process.
 
-    Returns {"results": {url: {"qualities": [...]}}} — failed or unfinished
-    URLs get an empty qualities list plus an "error" note so the UI can
-    retry them later instead of caching a permanent failure.
+    Returns {"results": {url: {"qualities": [...], "terminal": bool,
+    "reason": str|None}}}. A terminal result tells the UI to stop retrying the
+    target for this batch: it has no formats, is restricted, or has none of the
+    needed qualities. Non-terminal empty results remain retryable.
     """
     import json as _json
     import time
@@ -351,6 +378,10 @@ def cmd_formats_batch(urls_json, quality="best", fast=False, budget_s=240):
         urls = [u for u in _json.loads(urls_json) if u]
     except Exception:
         urls = []
+    try:
+        needed = set(int(x) for x in _json.loads(needed_qualities_json)) if needed_qualities_json else set()
+    except Exception:
+        needed = set()
     results = {}
     if not urls:
         success(results={})
@@ -371,11 +402,23 @@ def cmd_formats_batch(urls_json, quality="best", fast=False, budget_s=240):
         for f in done:
             u = futs[f]
             try:
-                results[u] = {"qualities": f.result()}
+                rows = f.result() or []
+                if not rows:
+                    results[u] = {"qualities": [], "terminal": True, "reason": "no_formats"}
+                    continue
+                if needed and not any(_row_matches_needed(r, needed) for r in rows):
+                    # None of the qualities this bulk job needs — stop probing it.
+                    results[u] = {"qualities": [], "terminal": True, "reason": "no_needed_quality"}
+                    continue
+                # Keep the full (mode-agnostic) row set when any row matches, so
+                # switching media mode later does not strand a half-filtered cache.
+                results[u] = {"qualities": rows, "terminal": False, "reason": None}
             except Exception as e:
-                results[u] = {"qualities": [], "error": str(e)}
+                terminal, reason = _classify_err(e)
+                results[u] = {"qualities": [], "terminal": terminal, "reason": reason, "error": str(e)}
         for f in not_done:
-            results[futs[f]] = {"qualities": [], "error": "batch time budget exceeded"}
+            results[futs[f]] = {"qualities": [], "terminal": False, "reason": "budget",
+                                "error": "batch time budget exceeded"}
     success(results=results)
 
 
@@ -426,7 +469,8 @@ def main():
     elif a[0] == "--formats-batch":
         cmd_formats_batch(a[1] if len(a) > 1 else "[]",
                           a[2] if len(a) > 2 else "best",
-                          len(a) > 3 and a[3] == "fast")
+                          len(a) > 3 and a[3] == "fast",
+                          needed_qualities_json=a[4] if len(a) > 4 else None)
     elif a[0] == "--target":
         try:
             ds = float(a[5]) if len(a) > 5 and a[5] else None

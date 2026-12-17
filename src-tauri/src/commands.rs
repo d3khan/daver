@@ -109,13 +109,20 @@ pub async fn probe_size(app: AppHandle, url: String, quality: Option<String>, fa
 }
 
 /// Batch size probe: one sidecar process for every URL instead of 2N process
-/// launches. Returns {"results": {url: {"qualities": [...]}}, ...}.
+/// launches. Returns {"results": {url: {"qualities": [...], "terminal": bool,
+/// "reason": ...}}, ...}. `neededQualities` (heights or bitrates for the current
+/// media mode) lets the sidecar mark tracks that lack any of them as terminal
+/// instead of re-probing them on every pass.
 #[tauri::command(rename_all = "camelCase")]
-pub async fn probe_sizes(app: AppHandle, urls: Vec<String>, quality: Option<String>, fast: Option<bool>) -> Result<serde_json::Value, String> {
+pub async fn probe_sizes(app: AppHandle, urls: Vec<String>, quality: Option<String>, fast: Option<bool>, needed_qualities: Option<Vec<i64>>) -> Result<serde_json::Value, String> {
     let q = quality.unwrap_or_else(|| "best".to_string());
     let urls_json = serde_json::to_string(&urls).map_err(|e| format!("Serialize probe urls: {e}"))?;
     let fast_arg = if fast.unwrap_or(false) { "fast" } else { "" };
-    let args = vec!["--formats-batch", urls_json.as_str(), q.as_str(), fast_arg];
+    let needed_json = match needed_qualities.as_ref() {
+        Some(v) if !v.is_empty() => serde_json::to_string(v).unwrap_or_else(|_| "[]".to_string()),
+        _ => String::new(),
+    };
+    let args = vec!["--formats-batch", urls_json.as_str(), q.as_str(), fast_arg, needed_json.as_str()];
     crate::sidecar::call_with_timeout(&app, "daver-searcher", &args, Duration::from_secs(600)).await
 }
 #[tauri::command(rename_all = "camelCase")]
