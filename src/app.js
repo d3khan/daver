@@ -299,6 +299,10 @@
   // postprocessor / bytes events must not overwrite its label or percent.
   const TERMINAL_TRACK_STATUS = new Set(["finished", "skipped", "failed", "cancelled"]);
 
+  function isTerminalTrackStatus(status) {
+    return TERMINAL_TRACK_STATUS.has(String(status || "").toLowerCase());
+  }
+
   // Turn a raw backend status into a concise UI label. Terminal statuses win so
   // the bar never reads "Running MoveFiles..." while sitting at 100%.
   function normalizeTrackStatus(raw, forcedPercent) {
@@ -350,31 +354,53 @@
     return null;
   }
 
-  // Progress events can fire many times per second. Coalesce DOM updates into
-  // one animation frame instead of touching the DOM per event.
-  let pendingProgress = null;
+  // Apply one progress event to its own track. Events are queued (not collapsed
+  // into a single slot) because the Rust batch loop emits skipped/finished
+  // tracks in a tight burst with no await between them; a single slot would
+  // drop all but the last and leave the rest stuck at "Queued".
+  function applyTrackProgress(payload) {
+    const p = payload || {};
+    const id = resolveProgressTrackId(p);
+    if (!id) return;
+    const prev = state.trackProgress[id];
+    // Do not let a late stage/bytes event undo a terminal outcome.
+    if (prev && isTerminalTrackStatus(prev.status)) return;
+    const forced = forcedStatusPercent(p.status);
+    const trackPercent = forced !== null
+      ? forced
+      // Unknown status: never regress below what the track already showed —
+      // postprocessor stages carry the track's low base percent.
+      : Math.max(prev ? prev.percent : 0, p.percent || 0);
+    updateTrackProgress(id, trackPercent, normalizeTrackStatus(p.status, forced));
+  }
+
+  let pendingProgress = [];
   let progressFrame = null;
 
   function scheduleProgressUpdate(payload) {
-    pendingProgress = payload;
+    pendingProgress.push(payload || {});
     if (progressFrame) return;
     progressFrame = requestAnimationFrame(() => {
       progressFrame = null;
-      const p = pendingProgress || {};
-      updateProgressUI(p.percent || 0, p.status || "Working…");
-      const id = resolveProgressTrackId(p);
-      if (!id) return;
-      // Do not regress a terminal track on late postprocessor events.
-      const previous = state.trackProgress[id];
-      if (previous && TERMINAL_TRACK_STATUS.has(String(previous.status).toLowerCase())) return;
-      const forced = forcedStatusPercent(p.status);
-      const trackPercent = forced !== null
-        ? forced
-        // Unknown status: never regress below what the track already showed —
-        // postprocessor stages carry the track's low base percent.
-        : Math.max(previous ? previous.percent : 0, p.percent || 0);
-      updateTrackProgress(id, trackPercent, normalizeTrackStatus(p.status, forced));
+      const batch = pendingProgress.splice(0);
+      if (!batch.length) return;
+      // The global bar follows only the newest event; every queued event is
+      // still applied to its own track.
+      const last = batch[batch.length - 1];
+      updateProgressUI(last.percent || 0, last.status || "Working…");
+      for (const p of batch) applyTrackProgress(p);
     });
+  }
+
+  // Drain any queued progress events synchronously (used before reconciling
+  // final job results so nothing is left unrendered).
+  function flushProgressQueue() {
+    if (progressFrame) {
+      cancelAnimationFrame(progressFrame);
+      progressFrame = null;
+    }
+    const batch = pendingProgress.splice(0);
+    for (const p of batch) applyTrackProgress(p);
   }
 
   let pendingBytes = null;
@@ -391,10 +417,10 @@
       if (el) el.textContent = `${p.title || "Downloading"} — ${mb(p.downloaded)} / ${mb(p.total)} MB (${(p.percent || 0).toFixed(2)}%)`;
       const id = resolveProgressTrackId(p);
       if (!id) return;
-      const cur = state.trackProgress[id];
+      const prev = state.trackProgress[id];
       // Never overwrite a terminal label (Finished/Skipped/Failed) with a late
       // "Downloading…" bytes event.
-      if (!cur || !TERMINAL_TRACK_STATUS.has(String(cur.status).toLowerCase())) {
+      if (!prev || !isTerminalTrackStatus(prev.status)) {
         updateTrackProgress(id, p.percent || 0, "Downloading…");
       }
     });
@@ -438,6 +464,8 @@
     window.__TAURI__.event.listen("job-finished", (event) => {
       const payload = event.payload || {};
       if (!isCurrentJob(payload)) return;
+      // Render anything still queued before reconciling the final results.
+      flushProgressQueue();
       const results = Array.isArray(payload.results) ? payload.results : [];
       const byId = new Map();
       for (const r of results) {
@@ -446,14 +474,22 @@
       }
       state.trackOrder.forEach(id => {
         const r = byId.get(id);
-        const cur = state.trackProgress[id] ? state.trackProgress[id].percent : 0;
         if (r) {
-          const pct = typeof r.percent === "number" ? r.percent : 100;
-          const status = r.status || (pct >= 100 ? "Finished" : "Stopped");
+          const status = r.status || "Finished";
+          const pct = Number.isFinite(Number(r.percent))
+            ? Number(r.percent)
+            : (/skip|finish|done|complete/i.test(status) ? 100 : 0);
           updateTrackProgress(id, pct, status);
           return;
         }
-        if (cur < 100) updateTrackProgress(id, cur, payload.cancelled ? "Cancelled" : "Stopped");
+        // No terminal result was reported. Do not mark it Finished; preserve a
+        // terminal state if one somehow exists, else mark Stopped/Cancelled.
+        const curState = state.trackProgress[id];
+        const cur = curState ? curState.percent : 0;
+        const curStatus = curState ? curState.status : "Waiting…";
+        if (cur < 100 && !isTerminalTrackStatus(curStatus)) {
+          updateTrackProgress(id, cur, payload.cancelled ? "Cancelled" : "Stopped");
+        }
       });
     });
 
