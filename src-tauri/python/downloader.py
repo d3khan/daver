@@ -10,6 +10,20 @@ from core import ffmpeg, tagging, util
 from core.events import fail, pp_hook, progress_hook, success, warn
 from providers import resolve_download_target
 
+
+def _is_retryable(err):
+    """True when the failure looks transient (network / throttling / bot-check),
+    so partial .part/.ytdl files should be kept for the next resume attempt
+    instead of being deleted."""
+    s = str(err).lower()
+    return any(k in s for k in (
+        "timed out", "timeout", "connection", "network", "reset by peer",
+        "http error 5", "http error 4", "rate limit", "too many requests",
+        "temporarily unavailable", "po token", "pot token", "sign in",
+        "not a bot", "confirm you", "403", "429", "unable to download",
+    ))
+
+
 def download(query, out_base, ffmpeg_path, song="", artist="",
              media_mode="audio", duration_ms=0, quality="best",
              playlist_cover=None, track_cover=None):
@@ -24,7 +38,7 @@ def download(query, out_base, ffmpeg_path, song="", artist="",
         "outtmpl": util.safe_outtmpl(out_base),
         "quiet": True, "noprogress": True,
         "socket_timeout": 30, "retries": 10,
-        "force_ipv4": True, "nopart": False,
+        "force_ipv4": True, "nopart": False, "continuedl": True,
         "progress_hooks": [progress_hook],
         "postprocessor_hooks": [pp_hook],
     }
@@ -113,8 +127,10 @@ def download(query, out_base, ffmpeg_path, song="", artist="",
             # strategy must not abort the whole download.
             continue
     else:
-        # All strategies failed — return last error so Rust can emit batch-paused if bot-related
-        util.cleanup_leftovers(out_base)
+        # All strategies failed. Keep .part/.ytdl when the failure looks
+        # transient so the next attempt resumes; only wipe on terminal errors.
+        if not _is_retryable(last_err):
+            util.cleanup_leftovers(out_base)
         return fail(last_err)
 
     if not info:
@@ -128,7 +144,8 @@ def download(query, out_base, ffmpeg_path, song="", artist="",
         return fail("Output file not found")
     size = os.path.getsize(final)
     if size < 10000:
-        util.cleanup_leftovers(out_base)
+        # Delete only the corrupt tiny final file; preserve any .part so the
+        # next attempt can resume instead of restarting from zero.
         try: os.remove(final)
         except Exception: pass
         return fail("Output too small")

@@ -114,7 +114,7 @@ pub async fn probe_size(app: AppHandle, url: String, quality: Option<String>, fa
 /// media mode) lets the sidecar mark tracks that lack any of them as terminal
 /// instead of re-probing them on every pass.
 #[tauri::command(rename_all = "camelCase")]
-pub async fn probe_sizes(app: AppHandle, urls: Vec<String>, quality: Option<String>, fast: Option<bool>, needed_qualities: Option<Vec<i64>>) -> Result<serde_json::Value, String> {
+pub async fn probe_sizes(app: AppHandle, urls: Vec<String>, quality: Option<String>, fast: Option<bool>, needed_qualities: Option<Vec<i64>>, allow_full_fallback: Option<bool>) -> Result<serde_json::Value, String> {
     let q = quality.unwrap_or_else(|| "best".to_string());
     let urls_json = serde_json::to_string(&urls).map_err(|e| format!("Serialize probe urls: {e}"))?;
     let fast_arg = if fast.unwrap_or(false) { "fast" } else { "" };
@@ -122,7 +122,10 @@ pub async fn probe_sizes(app: AppHandle, urls: Vec<String>, quality: Option<Stri
         Some(v) if !v.is_empty() => serde_json::to_string(v).unwrap_or_else(|_| "[]".to_string()),
         _ => String::new(),
     };
-    let args = vec!["--formats-batch", urls_json.as_str(), q.as_str(), fast_arg, needed_json.as_str()];
+    // "fast-only" tells the sidecar not to pay for a full extraction when the
+    // fast probe yields nothing; the learning sample uses "full".
+    let fallback = if allow_full_fallback.unwrap_or(true) { "full" } else { "fast-only" };
+    let args = vec!["--formats-batch", urls_json.as_str(), q.as_str(), fast_arg, needed_json.as_str(), fallback];
     crate::sidecar::call_with_timeout(&app, "daver-searcher", &args, Duration::from_secs(600)).await
 }
 #[tauri::command(rename_all = "camelCase")]
@@ -130,8 +133,23 @@ pub async fn pick_folder(app: AppHandle) -> Result<Option<String>, String> {
     let folder = app.dialog().file().set_title("Choose output folder").blocking_pick_folder();
     Ok(folder.map(|p| p.to_string()))
 }
+/// Cancel the active download batch: set the shared flag and tear down the
+/// running sidecar (flag + process tree). The UI fires this without awaiting so
+/// a stuck kill can never block a new search.
+#[tauri::command]
+pub async fn cancel_job(state: tauri::State<'_, crate::JobState>) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    state.cancel.store(true, Ordering::SeqCst);
+    let pid = *state.child_pid.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pid) = pid {
+        std::thread::spawn(move || crate::sidecar::kill_process_tree(pid));
+    }
+    Ok(())
+}
 #[tauri::command(rename_all = "camelCase")]
-pub async fn download_track(app: AppHandle, tracks: Vec<TrackResult>, output_dir: String, mode: Option<String>, media_mode: Option<String>, quality: Option<String>, bulk: Option<bool>) -> Result<(), String> {
+pub async fn download_track(app: AppHandle, tracks: Vec<TrackResult>, output_dir: String, mode: Option<String>, media_mode: Option<String>, quality: Option<String>, bulk: Option<bool>, job_id: Option<String>) -> Result<(), String> {
+    let job_id = job_id.filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("job-{}", uuid::Uuid::new_v4()));
     let mut out_path = PathBuf::from(&output_dir);
     if bulk.unwrap_or(false) {
         let stamp = utc_timestamp();
@@ -155,7 +173,7 @@ pub async fn download_track(app: AppHandle, tracks: Vec<TrackResult>, output_dir
     let qual = quality.clone();
     let folder_str = out_path.to_string_lossy().to_string();
     let stamp = utc_timestamp();
-    let result = crate::download::download_batch(&app, metas, &out_path, overwrite, media, &quality).await;
+    let result = crate::download::download_batch(&app, metas, &out_path, overwrite, media, &quality, &job_id).await;
     let status = if result.is_ok() { "done" } else { "error" };
     append_history(&app, HistoryEntry {
         title, folder: folder_str, mode: mode_str.to_string(), media_mode: media_str,

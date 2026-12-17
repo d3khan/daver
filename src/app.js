@@ -15,9 +15,11 @@
     probeGen: 0,
     preview: { track: null, data: null, mode: "audio", el: null },
     // Per-track progress for batch downloads
-    trackProgress: {}, // trackId -> { percent, status, title }
+    trackProgress: {}, // trackId -> { percent, status, title, countedComplete }
     trackOrder: [], // ordered list of track IDs for display
     trackLookup: null, // Map: id / "t:title" / "ta:title artist" -> trackId
+    trackEls: null, // Map: trackId -> { item, fill, percent, status } cached DOM refs
+    completedTracks: 0, // incrementally-maintained completed count
     // get_preview results keyed by "trackId|mediaMode"
     previewCache: {},
     // Tracks whose probe is terminal (no formats / restricted / not applicable).
@@ -39,12 +41,18 @@
   // still in flight sees its token go stale and bails out instead of letting an
   // old result win over a newer one.
   let actionSeq = 0;
+  // jobId of the download currently being rendered. Progress events carrying a
+  // different jobId are ignored so a cancelled/old batch cannot repaint the
+  // new view after a cancel + re-search.
+  let activeJobId = null;
 
   async function beginAction() {
     const token = ++actionSeq;
-    // Cancel any running download / job (no-op when the backend has no cancel
-    // command; the token + probeGen checks below are what actually invalidate).
-    try { await invoke("cancel_job"); } catch (_) {}
+    // Fire-and-forget: a stuck/slow backend cancel must never freeze the next
+    // search or resolve. The Rust side sets a flag and kills the sidecar.
+    void invoke("cancel_job").catch(() => {});
+    // Ignore any late events from the previous job.
+    activeJobId = null;
     // Invalidate in-flight probes.
     state.probeGen++;
     // Close any preview.
@@ -54,6 +62,15 @@
 
   function isCurrentAction(token) {
     return token === actionSeq;
+  }
+
+  // Events carry a jobId; once a job is active, ignore events from any other
+  // job so a cancelled/old batch cannot repaint the new view.
+  function isCurrentJob(payload) {
+    if (!payload) return true;
+    const jid = payload.jobId;
+    if (jid == null || activeJobId == null) return true;
+    return jid === activeJobId;
   }
 
   function fmtMs(ms) {
@@ -141,6 +158,18 @@
     if (body) body.hidden = !open;
     const t = $("activity-toggle");
     if (t) t.setAttribute("aria-expanded", String(open));
+    // Render the accumulated per-track state once when the panel is opened
+    // (updates were deferred to state while it was collapsed).
+    if (open && state.trackEls) {
+      for (const id of state.trackOrder) {
+        const track = state.trackProgress[id];
+        const els = state.trackEls.get(id);
+        if (!track || !els) continue;
+        if (els.fill) els.fill.style.width = track.percent + "%";
+        if (els.percent) els.percent.textContent = track.percent.toFixed(2) + "%";
+        if (els.status) els.status.textContent = track.status;
+      }
+    }
   }
 
   function updateProgressUI(percent, status) {
@@ -162,14 +191,18 @@
   function initTrackProgress(tracks) {
     state.trackProgress = {};
     state.trackOrder = (tracks || []).map(t => t.id);
+    state.completedTracks = 0;
     buildTrackLookup(tracks);
     const block = $("track-progress-block");
     const list = $("track-progress-list");
     const countEl = $("track-progress-count");
     if (!block || !list) return;
-    if (!tracks || tracks.length <= 1) { block.hidden = true; return; }
+    if (!tracks || tracks.length <= 1) { block.hidden = true; state.trackEls = null; return; }
     block.hidden = false;
     list.innerHTML = "";
+    // Cache each row's DOM nodes once so per-event updates never re-query the
+    // list (an O(n) querySelector per progress event was the expand-freeze cause).
+    state.trackEls = new Map();
     tracks.forEach(track => {
       const item = document.createElement("div");
       item.className = "track-progress-item";
@@ -180,32 +213,50 @@
           <span class="track-progress-item-percent">0.00%</span>
         </div>
         <div class="track-progress-item-bar"><div class="track-progress-item-fill"></div></div>
-        <div class="track-progress-item-status">Waiting…</div>
+        <div class="track-progress-item-status">Queued…</div>
       `;
       list.appendChild(item);
+      state.trackEls.set(track.id, {
+        item,
+        fill: item.querySelector(".track-progress-item-fill"),
+        percent: item.querySelector(".track-progress-item-percent"),
+        status: item.querySelector(".track-progress-item-status"),
+      });
     });
     if (countEl) countEl.textContent = `0 / ${tracks.length}`;
   }
 
   function updateTrackProgress(trackId, percent, status) {
-    const track = state.trackProgress[trackId] || { percent: 0, status: "Waiting…" };
+    const track = state.trackProgress[trackId] || { percent: 0, status: "Queued…" };
+    const prevPercent = track.percent;
+    const prevStatus = track.status;
     track.percent = typeof percent === "number" ? percent : track.percent;
     if (status) track.status = status;
     state.trackProgress[trackId] = track;
 
-    const item = $(`track-progress-list`)?.querySelector(`[data-track-id="${trackId}"]`);
-    if (!item) return;
-    const fill = item.querySelector(".track-progress-item-fill");
-    const percentEl = item.querySelector(".track-progress-item-percent");
-    const statusEl = item.querySelector(".track-progress-item-status");
-    if (fill) fill.style.width = track.percent + "%";
-    if (percentEl) percentEl.textContent = track.percent.toFixed(2) + "%";
-    if (statusEl) statusEl.textContent = track.status;
+    // Incremental completed count (O(1) per update instead of filtering the
+    // whole list on every event).
+    if (track.percent >= 100 && !track.countedComplete) {
+      track.countedComplete = true;
+      state.completedTracks = (state.completedTracks || 0) + 1;
+      const countEl = $("track-progress-count");
+      if (countEl) countEl.textContent = `${state.completedTracks} / ${state.trackOrder.length}`;
+    }
 
-    // Update completed count
-    const completed = state.trackOrder.filter(id => (state.trackProgress[id]?.percent || 0) >= 100).length;
-    const countEl = $("track-progress-count");
-    if (countEl) countEl.textContent = `${completed} / ${state.trackOrder.length}`;
+    // While the panel is collapsed, store state only and render once on open —
+    // avoids layout/paint work for a hidden list during a large batch.
+    const block = $("track-progress-block");
+    if (block && block.hidden) return;
+
+    const els = state.trackEls ? state.trackEls.get(trackId) : null;
+    if (!els) return;
+    if (track.percent !== prevPercent) {
+      if (els.fill) els.fill.style.width = track.percent + "%";
+      if (els.percent) els.percent.textContent = track.percent.toFixed(2) + "%";
+    }
+    if (status && track.status !== prevStatus) {
+      if (els.status) els.status.textContent = track.status;
+    }
   }
 
   function resetTrackProgress() {
@@ -214,6 +265,8 @@
     state.trackProgress = {};
     state.trackOrder = [];
     state.trackLookup = null;
+    state.trackEls = null;
+    state.completedTracks = 0;
   }
 
   function escapeHtml(s) {
@@ -240,6 +293,24 @@
       return 100;
     }
     return null;
+  }
+
+  // Terminal per-track states. Once a track reaches one of these, late
+  // postprocessor / bytes events must not overwrite its label or percent.
+  const TERMINAL_TRACK_STATUS = new Set(["finished", "skipped", "failed", "cancelled"]);
+
+  // Turn a raw backend status into a concise UI label. Terminal statuses win so
+  // the bar never reads "Running MoveFiles..." while sitting at 100%.
+  function normalizeTrackStatus(raw, forcedPercent) {
+    const s = String(raw || "").toLowerCase();
+    if (/skip|already|exists|up.to.date/.test(s)) return "Skipped";
+    if (/cancel/.test(s)) return "Cancelled";
+    if (/error|failed|unable|exception/.test(s)) return "Failed";
+    if (/retry/.test(s)) return "Retrying…";
+    if (/wait|queued|pending/.test(s)) return "Queued…";
+    if (forcedPercent === 100) return "Finished";
+    if (forcedPercent === 0 && /start/.test(s)) return "Starting…";
+    return raw || "Working…";
   }
 
   function normTrackKey(s) {
@@ -293,17 +364,16 @@
       updateProgressUI(p.percent || 0, p.status || "Working…");
       const id = resolveProgressTrackId(p);
       if (!id) return;
+      // Do not regress a terminal track on late postprocessor events.
+      const previous = state.trackProgress[id];
+      if (previous && TERMINAL_TRACK_STATUS.has(String(previous.status).toLowerCase())) return;
       const forced = forcedStatusPercent(p.status);
-      let trackPercent;
-      if (forced !== null) {
-        trackPercent = forced;
-      } else {
-        // Unknown status: never let a track regress below what it already
-        // showed — postprocessor stages ("Running MoveFiles...") carry the
-        // track's low base percent and must not undo a near-complete bar.
-        trackPercent = Math.max(state.trackProgress[id] ? state.trackProgress[id].percent : 0, p.percent || 0);
-      }
-      updateTrackProgress(id, trackPercent, p.status || "Working…");
+      const trackPercent = forced !== null
+        ? forced
+        // Unknown status: never regress below what the track already showed —
+        // postprocessor stages carry the track's low base percent.
+        : Math.max(previous ? previous.percent : 0, p.percent || 0);
+      updateTrackProgress(id, trackPercent, normalizeTrackStatus(p.status, forced));
     });
   }
 
@@ -320,13 +390,21 @@
       const el = $("progress-title");
       if (el) el.textContent = `${p.title || "Downloading"} — ${mb(p.downloaded)} / ${mb(p.total)} MB (${(p.percent || 0).toFixed(2)}%)`;
       const id = resolveProgressTrackId(p);
-      if (id) updateTrackProgress(id, p.percent || 0, "Downloading…");
+      if (!id) return;
+      const cur = state.trackProgress[id];
+      // Never overwrite a terminal label (Finished/Skipped/Failed) with a late
+      // "Downloading…" bytes event.
+      if (!cur || !TERMINAL_TRACK_STATUS.has(String(cur.status).toLowerCase())) {
+        updateTrackProgress(id, p.percent || 0, "Downloading…");
+      }
     });
   }
 
   if (window.__TAURI__ && window.__TAURI__.event) {
     window.__TAURI__.event.listen("download-progress", (event) => {
-      const { percent, status, trackId } = event.payload || {};
+      const payload = event.payload || {};
+      if (!isCurrentJob(payload)) return;
+      const { percent, status, trackId } = payload;
       const bar = $("progress-bar");
       if (bar) bar.classList.remove("is-empty");
       if (status) {
@@ -342,19 +420,40 @@
     });
 
     window.__TAURI__.event.listen("download-bytes", (event) => {
-      scheduleBytesUpdate(event.payload || {});
+      const payload = event.payload || {};
+      if (!isCurrentJob(payload)) return;
+      scheduleBytesUpdate(payload);
     });
 
-    window.__TAURI__.event.listen("download-error", (event) => addLog(event.payload?.error || "Unknown error", "error"));
+    window.__TAURI__.event.listen("download-error", (event) => {
+      const payload = event.payload || {};
+      if (!isCurrentJob(payload)) return;
+      addLog(payload.error || "Unknown error", "error");
+    });
     window.__TAURI__.event.listen("download-log", (event) => addLog(event.payload?.message || "", "warn"));
 
-    // Final reconciliation: when the batch job ends, force any track that never
-    // received a completion event to 100% so the list can't strand at partial
-    // percentages even if an individual status string was missed.
-    window.__TAURI__.event.listen("job-finished", () => {
+    // Reconcile per-track outcomes from the job-finished payload. Tracks with a
+    // reported result use it (Skipped/Failed/Finished/Cancelled); tracks with no
+    // result are not lied about — they are marked Stopped (or Cancelled).
+    window.__TAURI__.event.listen("job-finished", (event) => {
+      const payload = event.payload || {};
+      if (!isCurrentJob(payload)) return;
+      const results = Array.isArray(payload.results) ? payload.results : [];
+      const byId = new Map();
+      for (const r of results) {
+        const id = r && (r.trackId || r.track_id);
+        if (id) byId.set(id, r);
+      }
       state.trackOrder.forEach(id => {
+        const r = byId.get(id);
         const cur = state.trackProgress[id] ? state.trackProgress[id].percent : 0;
-        if (cur < 100) updateTrackProgress(id, 100, "Finished");
+        if (r) {
+          const pct = typeof r.percent === "number" ? r.percent : 100;
+          const status = r.status || (pct >= 100 ? "Finished" : "Stopped");
+          updateTrackProgress(id, pct, status);
+          return;
+        }
+        if (cur < 100) updateTrackProgress(id, cur, payload.cancelled ? "Cancelled" : "Stopped");
       });
     });
 
@@ -657,21 +756,30 @@
   // blocked when it shares no quality with anything seen in this media mode.
   function learnNeededQualities(ids) {
     if (state.mediaMode !== "audio" && state.mediaMode !== "video") return;
-    const keys = new Set();
+    const freq = new Map();
     let ok = 0;
-    (ids || []).forEach(id => {
+    for (const id of ids || []) {
       const qs = state.sizeCache[id];
-      if (!Array.isArray(qs) || !qs.length) return;
+      if (!Array.isArray(qs) || !qs.length) continue;
       ok++;
-      qs.forEach(q => {
-        if (state.mediaMode === "video") {
-          if (q.type === "video" && q.height) keys.add(Number(q.height));
-        } else if (q.type === "audio" && q.abr) {
-          keys.add(Number(q.abr));
+      const seen = new Set();
+      for (const q of qs) {
+        const key = state.mediaMode === "video"
+          ? (q.type === "video" && q.height ? Number(q.height) : null)
+          : (q.type === "audio" && q.abr ? Number(q.abr) : null);
+        if (key && !seen.has(key)) {
+          seen.add(key);
+          freq.set(key, (freq.get(key) || 0) + 1);
         }
-      });
-    });
-    if (ok >= 2 && keys.size) state.bulkNeededQualities = Array.from(keys);
+      }
+    }
+    if (ok < 2) return;
+    // Keep only qualities present in at least half of successful probes, so a
+    // quality only a couple of tracks have stops being "needed" by everyone.
+    const threshold = Math.max(2, Math.ceil(ok * 0.5));
+    state.bulkNeededQualities = Array.from(freq)
+      .filter(([, count]) => count >= threshold)
+      .map(([key]) => key);
   }
 
   async function probeAll(tracks) {
@@ -714,34 +822,52 @@
     const nResolve = Math.min(PROBE_CONCURRENCY, list.length);
     await Promise.all(Array.from({ length: nResolve }, () => resolveWorker()));
 
-    // Phase 2: one batched probe process for every resolved target —
-    // the total size is recalculated once afterwards, not per track.
+    // Phase 2: probe in two passes. A small head sample runs with full fallback
+    // so we learn the qualities this bulk job actually needs; the rest then run
+    // fast-only filtered by those qualities, so tracks that cannot supply them
+    // are marked terminal without paying for a full extraction.
+    const processResults = (batchIds, res) => {
+      const map = (res && res.results) || {};
+      batchIds.forEach(id => {
+        const entry = map[urlOf.get(id)] || {};
+        const qs = Array.isArray(entry.qualities) ? entry.qualities : [];
+        if (entry.terminal) {
+          // Dead end for this batch (no formats / restricted / none of the
+          // needed qualities): stop retrying until media mode changes.
+          state.probeBlocked[id] = entry.reason || "terminal";
+          delete state.sizeCache[id];
+          return;
+        }
+        if (qs.length) {
+          state.sizeCache[id] = qs;
+          delete state.probeBlocked[id];
+        } else {
+          delete state.sizeCache[id];
+        }
+      });
+    };
     const ids = Array.from(urlOf.keys());
     if (ids.length) {
-      const urls = ids.map(id => urlOf.get(id));
-      const neededQualities = Array.isArray(state.bulkNeededQualities) ? state.bulkNeededQualities : [];
+      const sampleSize = Math.min(8, ids.length);
+      const sampleIds = ids.slice(0, sampleSize);
+      const restIds = ids.slice(sampleSize);
       try {
-        const res = await invoke("probe_sizes", { urls, quality: "best", fast: true, neededQualities });
-        if (gen !== state.probeGen) return;
-        const map = (res && res.results) || {};
-        ids.forEach(id => {
-          const entry = map[urlOf.get(id)] || {};
-          const qs = Array.isArray(entry.qualities) ? entry.qualities : [];
-          if (entry.terminal) {
-            // Dead end for this batch (no formats / restricted / none of the
-            // needed qualities): stop retrying until media mode changes.
-            state.probeBlocked[id] = entry.reason || "terminal";
-            delete state.sizeCache[id];
-            return;
-          }
-          if (qs.length) {
-            state.sizeCache[id] = qs;
-            delete state.probeBlocked[id];
-          } else {
-            delete state.sizeCache[id];
-          }
+        const sampleRes = await invoke("probe_sizes", {
+          urls: sampleIds.map(id => urlOf.get(id)), quality: "best", fast: true,
+          neededQualities: [], allowFullFallback: true
         });
-        learnNeededQualities(ids);
+        if (gen !== state.probeGen) return;
+        processResults(sampleIds, sampleRes);
+        learnNeededQualities(sampleIds);
+        if (restIds.length) {
+          const neededQualities = Array.isArray(state.bulkNeededQualities) ? state.bulkNeededQualities : [];
+          const restRes = await invoke("probe_sizes", {
+            urls: restIds.map(id => urlOf.get(id)), quality: "best", fast: true,
+            neededQualities, allowFullFallback: false
+          });
+          if (gen !== state.probeGen) return;
+          processResults(restIds, restRes);
+        }
       } catch (e) {
         if (gen !== state.probeGen) return;
         addLog("Batch size probe failed — retrying a few tracks individually: " + e, "warn");
@@ -1149,6 +1275,9 @@
     // stale result cannot win over this job.
     const token = await beginAction();
     if (!isCurrentAction(token)) return;
+    // Tag this job so late events from any previous job are ignored.
+    const jobId = "job-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
+    activeJobId = jobId;
     const selectedQuality = $("quality-select")?.value || "best";
     const btn = $("start-btn");
     if (btn) { btn.disabled = true; btn.textContent = "Processing…"; }
@@ -1173,7 +1302,8 @@
         mode: state.mode,
         mediaMode: state.mediaMode,
         quality: selectedQuality,
-        bulk: state.view === "bulk"
+        bulk: state.view === "bulk",
+        jobId
       });
       if (!isCurrentAction(token)) return;
       setStatus("done", "Done");
@@ -1183,6 +1313,7 @@
       addLog("Download failed: " + e, "error");
       setStatus("error", "Error");
     } finally {
+      activeJobId = null;
       setRunning(false);
       resetTrackProgress();
       if (btn) { btn.disabled = false; setMode(); }
@@ -1194,13 +1325,19 @@
     const btn = $("cancel-btn");
     if (btn) btn.disabled = true;
     addLog("Cancel requested…", "warn");
-    let stopped = false;
-    for (const cmd of ["cancel_batch", "cancel_download", "stop_batch"]) {
-      try { await invoke(cmd); stopped = true; break; } catch (e) { /* try next */ }
+    // Invalidate frontend async work and ignore any late events from this job.
+    activeJobId = null;
+    actionSeq++;
+    state.probeGen++;
+    // Fire-and-forget backend cancel: set the flag and kill the sidecar. Never
+    // await it, so a stuck kill cannot freeze the UI.
+    void invoke("cancel_job").catch(() => {});
+    // Mark visible tracks as Cancelled rather than leaving them mid-flight.
+    for (const id of state.trackOrder) {
+      const cur = state.trackProgress[id] ? state.trackProgress[id].percent : 0;
+      if (cur < 100) updateTrackProgress(id, cur, "Cancelled");
     }
-    if (!stopped) addLog("No backend cancel command — the current file may finish.", "warn");
     setStatus("cancelled", "Cancelled");
-    resetTrackProgress();
     if (btn) { btn.hidden = true; btn.disabled = false; }
     const start = $("start-btn"); if (start) start.disabled = false;
     setMode();

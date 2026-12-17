@@ -18,6 +18,20 @@ pub struct AppState {
     pub running: AtomicBool,
 }
 
+/// Shared cancellation state for the download batch. `cancel_job` sets the flag
+/// and kills the registered sidecar child; the batch loop checks it between
+/// tracks so a cancel actually stops work instead of only hiding the UI.
+pub struct JobState {
+    pub cancel: AtomicBool,
+    pub child_pid: std::sync::Mutex<Option<u32>>,
+}
+
+impl Default for JobState {
+    fn default() -> Self {
+        Self { cancel: AtomicBool::new(false), child_pid: std::sync::Mutex::new(None) }
+    }
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -72,6 +86,7 @@ pub fn run() {
             let settings = commands::resolve_settings(&settings_path);
             app.manage(AppState { settings: std::sync::Mutex::new(settings), settings_path, running: AtomicBool::new(false) });
             app.manage(batch::BatchControl::default());
+            app.manage(JobState::default());
             let quit = MenuItemBuilder::with_id("quit", "Quit").build(app)?;
             let show = MenuItemBuilder::with_id("show", "Show").build(app)?;
             let menu = MenuBuilder::new(app).items(&[&show, &quit]).build()?;
@@ -93,6 +108,7 @@ pub fn run() {
             commands::get_preview, commands::get_history,
             commands::log_trace, commands::log_debug, commands::log_info, commands::log_warn, commands::log_error,
             commands::log_batch, commands::get_log_path,
+            commands::cancel_job,
             batch::resume_batch,
         ])
         .run(tauri::generate_context!())

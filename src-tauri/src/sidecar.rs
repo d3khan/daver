@@ -1,7 +1,7 @@
 use serde_json::Value;
 use std::path::PathBuf;
 use std::time::Duration;
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 use tauri_plugin_shell::process::CommandEvent;
 use tauri_plugin_shell::ShellExt;
 use tokio::time::timeout;
@@ -9,6 +9,35 @@ use tokio::time::timeout;
 pub fn last_json(stdout: &str) -> Value {
     stdout.lines().rev().find(|l| l.trim().starts_with('{'))
         .and_then(|l| serde_json::from_str(l.trim()).ok()).unwrap_or_default()
+}
+
+/// Kill a sidecar process and its children (ffmpeg). Windows tears down the
+/// whole tree with taskkill /T; elsewhere we signal the pid directly.
+pub fn kill_process_tree(pid: u32) {
+    #[cfg(windows)]
+    let _ = std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    #[cfg(not(windows))]
+    let _ = std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+fn register_child_pid(app: &AppHandle, pid: u32) {
+    if let Some(st) = app.try_state::<crate::JobState>() {
+        if let Ok(mut g) = st.child_pid.lock() { *g = Some(pid); }
+    }
+}
+
+fn clear_child_pid(app: &AppHandle) {
+    if let Some(st) = app.try_state::<crate::JobState>() {
+        if let Ok(mut g) = st.child_pid.lock() { *g = None; }
+    }
 }
 
 pub async fn call(app: &AppHandle, name: &str, args: &[&str]) -> Result<Value, String> {
@@ -45,8 +74,10 @@ pub async fn call_with_timeout(app: &AppHandle, name: &str, args: &[&str], timeo
 pub async fn run_download<F>(app: &AppHandle, args: Vec<String>, mut on_event: F) -> Result<Option<PathBuf>, String>
 where F: FnMut(Value) {
     let cmd = app.shell().sidecar("daver-downloader").map_err(|e| format!("Sidecar error: {e}"))?;
-    let (mut rx, _child) = cmd.args(args.iter().map(String::as_str).collect::<Vec<&str>>())
+    let (mut rx, child) = cmd.args(args.iter().map(String::as_str).collect::<Vec<&str>>())
         .spawn().map_err(|e| format!("Spawn failed: {e}"))?;
+    // Expose the child pid so cancel_job can tear it down mid-download.
+    register_child_pid(app, child.pid());
     let mut path: Option<PathBuf> = None;
     let mut err: Option<String> = None;
     let mut code: Option<i32> = None;
@@ -76,6 +107,7 @@ where F: FnMut(Value) {
             _ => {}
         }
     }
+    clear_child_pid(app);
     if let Some(e) = err { return Err(e); }
     if path.is_some() { return Ok(path); }
     let _ = code;

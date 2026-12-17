@@ -219,12 +219,14 @@ def _combine(v_bytes, v_kind, a_bytes, a_kind):
     return v_bytes + a_bytes, kind
 
 
-def _extract_info(url, fast=False):
+def _extract_info(url, fast=False, allow_full_fallback=True):
     """Extract video info, falling back from the fast path to full extraction.
 
     Fast extraction is fragile (PO-token / restriction dependent): if it
     errors or yields no formats, retry with the full extraction. Only fail
-    when both paths produce nothing usable.
+    when both paths produce nothing usable. With allow_full_fallback=False (the
+    bulk "rest" phase) a fast probe that yields nothing is left empty instead of
+    paying for a full extraction just to learn it has no useful qualities.
     """
     if fast:
         try:
@@ -232,6 +234,8 @@ def _extract_info(url, fast=False):
         except Exception:
             info = None
         if not info or not (info.get("formats") or []):
+            if not allow_full_fallback:
+                return info or {}
             info = youtube.formats(url)
         return info
     return youtube.formats(url)
@@ -363,17 +367,23 @@ def _classify_err(err):
 
 
 def cmd_formats_batch(urls_json, quality="best", fast=False, budget_s=240,
-                      needed_qualities_json=None):
+                      needed_qualities_json=None, fallback_mode="full"):
     """Probe many URLs in a single sidecar process.
 
     Returns {"results": {url: {"qualities": [...], "terminal": bool,
     "reason": str|None}}}. A terminal result tells the UI to stop retrying the
     target for this batch: it has no formats, is restricted, or has none of the
     needed qualities. Non-terminal empty results remain retryable.
+
+    Uses a bounded pool of daemon worker threads instead of a ThreadPoolExecutor
+    context manager: the executor's __exit__ waits for every worker even after
+    the deadline, which can hang the sidecar far past its budget. Daemon threads
+    let the process exit at the deadline and abandon stuck extractions.
     """
     import json as _json
     import time
-    import concurrent.futures
+    import queue
+    import threading
     try:
         urls = [u for u in _json.loads(urls_json) if u]
     except Exception:
@@ -382,6 +392,7 @@ def cmd_formats_batch(urls_json, quality="best", fast=False, budget_s=240,
         needed = set(int(x) for x in _json.loads(needed_qualities_json)) if needed_qualities_json else set()
     except Exception:
         needed = set()
+    allow_full = (fallback_mode != "fast-only")
     results = {}
     if not urls:
         success(results={})
@@ -392,34 +403,55 @@ def cmd_formats_batch(urls_json, quality="best", fast=False, budget_s=240,
     def _probe(url):
         if time.monotonic() >= deadline:
             raise RuntimeError("batch time budget exceeded")
-        info = _extract_info(url, fast)
+        info = _extract_info(url, fast, allow_full_fallback=allow_full)
         return _build_qualities(info, quality)["qualities"]
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-        futs = {ex.submit(_probe, u): u for u in urls}
-        done, not_done = concurrent.futures.wait(
-            futs, timeout=max(1.0, deadline - time.monotonic()))
-        for f in done:
-            u = futs[f]
+    task_q = queue.Queue()
+    res_q = queue.Queue()
+
+    def worker():
+        while True:
+            u = task_q.get()
+            if u is None:
+                return
             try:
-                rows = f.result() or []
-                if not rows:
-                    results[u] = {"qualities": [], "terminal": True, "reason": "no_formats"}
-                    continue
-                if needed and not any(_row_matches_needed(r, needed) for r in rows):
-                    # None of the qualities this bulk job needs — stop probing it.
-                    results[u] = {"qualities": [], "terminal": True, "reason": "no_needed_quality"}
-                    continue
-                # Keep the full (mode-agnostic) row set when any row matches, so
-                # switching media mode later does not strand a half-filtered cache.
-                results[u] = {"qualities": rows, "terminal": False, "reason": None}
+                res_q.put((u, _probe(u), None))
             except Exception as e:
-                terminal, reason = _classify_err(e)
-                results[u] = {"qualities": [], "terminal": terminal, "reason": reason, "error": str(e)}
-        for f in not_done:
-            results[futs[f]] = {"qualities": [], "terminal": False, "reason": "budget",
-                                "error": "batch time budget exceeded"}
+                res_q.put((u, None, e))
+
+    for _ in range(max(1, min(4, len(urls)))):
+        threading.Thread(target=worker, daemon=True).start()
+    for u in urls:
+        task_q.put(u)
+
+    pending = set(urls)
+    while pending and time.monotonic() < deadline:
+        try:
+            u, rows, err = res_q.get(timeout=0.25)
+        except queue.Empty:
+            continue
+        pending.discard(u)
+        if err is not None:
+            terminal, reason = _classify_err(err)
+            results[u] = {"qualities": [], "terminal": terminal, "reason": reason, "error": str(err)}
+            continue
+        rows = rows or []
+        if not rows:
+            results[u] = {"qualities": [], "terminal": True, "reason": "no_formats"}
+            continue
+        if needed and not any(_row_matches_needed(r, needed) for r in rows):
+            # None of the qualities this bulk job needs — stop probing it.
+            results[u] = {"qualities": [], "terminal": True, "reason": "no_needed_quality"}
+            continue
+        # Keep the full (mode-agnostic) row set when any row matches, so
+        # switching media mode later does not strand a half-filtered cache.
+        results[u] = {"qualities": rows, "terminal": False, "reason": None}
+
+    for u in pending:
+        results[u] = {"qualities": [], "terminal": False, "reason": "budget",
+                      "error": "batch time budget exceeded"}
     success(results=results)
+    sys.stdout.flush()
 
 
 def _formats_bounded(url, quality="best", seconds=25, fast=False):
@@ -470,7 +502,8 @@ def main():
         cmd_formats_batch(a[1] if len(a) > 1 else "[]",
                           a[2] if len(a) > 2 else "best",
                           len(a) > 3 and a[3] == "fast",
-                          needed_qualities_json=a[4] if len(a) > 4 else None)
+                          needed_qualities_json=a[4] if len(a) > 4 else None,
+                          fallback_mode=a[5] if len(a) > 5 else "full")
     elif a[0] == "--target":
         try:
             ds = float(a[5]) if len(a) > 5 and a[5] else None
