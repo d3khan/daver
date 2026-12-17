@@ -400,6 +400,12 @@
       progressFrame = null;
     }
     const batch = pendingProgress.splice(0);
+    if (batch.length) {
+      // Mirror the rAF scheduler: the global bar follows the newest event so a
+      // flush never leaves it stuck at an earlier stage percentage.
+      const last = batch[batch.length - 1];
+      updateProgressUI(last.percent || 0, last.status || "Working…");
+    }
     for (const p of batch) applyTrackProgress(p);
   }
 
@@ -466,6 +472,10 @@
       if (!isCurrentJob(payload)) return;
       // Render anything still queued before reconciling the final results.
       flushProgressQueue();
+      // Always end on a terminal 100% state. The final progress event can be
+      // cancelled by flushProgressQueue() before its rAF runs, which left the
+      // global bar stuck at the last stage percentage (e.g. 98.68% MoveFiles).
+      updateProgressUI(100, payload.cancelled ? "Cancelled" : "Finished");
       const results = Array.isArray(payload.results) ? payload.results : [];
       const byId = new Map();
       for (const r of results) {
